@@ -1,0 +1,86 @@
+#include "physics.h"
+#include <algorithm>
+static void put(Bytes& o, const void* p, size_t n) { o.insert(o.end(), (const u8*)p, (const u8*)p + n); }
+template <class T> static void put(Bytes& o, const T& v) { put(o, &v, sizeof v); }
+template <class T> static void get(const Bytes& b, size_t& at, T& v) { if (at > b.size() || b.size() - at < sizeof v) fail("damaged physics data"); memcpy(&v, &b[at], sizeof v); at += sizeof v; }
+static u32 num(const Bytes& b, size_t& at) { u32 n; get(b, at, n); if (n > 100000) fail("damaged physics data"); return n; }
+static void putInts(Bytes& o, const std::vector<int>& v) { put(o, (u32)v.size()); for (int i : v) put(o, i); }
+static std::vector<int> ints(const Bytes& b, size_t& at) { std::vector<int> v(num(b, at)); for (int& i : v) get(b, at, i); return v; }
+void Rig::save(Bytes& o) const {
+    put(o, bones); put(o, root); put(o, rootPos);
+    put(o, (u32)colliders.size()); for (auto& c : colliders) put(o, c);
+    put(o, (u32)joints.size()); for (auto& j : joints) { put(o, j.head); put(o, j.tail); put(o, j.parent); put(o, j.bone); put(o, j.stiffness); put(o, j.drag); put(o, j.radius); put(o, j.gravity); putInts(o, j.colliders); }
+    put(o, (u32)batches.size()); for (auto& b : batches) { put(o, b.count); putInts(o, b.slot); }
+}
+Rig Rig::load(const Bytes& b, size_t& at) {
+    Rig r; auto bad = [] { fail("damaged physics data"); }; r.bones = num(b, at); get(b, at, r.root); get(b, at, r.rootPos); auto bone = [&](int i) { if (i < 0 || (u32)i >= r.bones) bad(); }; bone(r.root);
+    r.colliders.resize(num(b, at)); for (auto& c : r.colliders) { get(b, at, c); bone(c.bone); }
+    r.joints.resize(num(b, at)); for (size_t i = 0; i < r.joints.size(); i++) { auto& j = r.joints[i]; get(b, at, j.head); get(b, at, j.tail); get(b, at, j.parent); get(b, at, j.bone); get(b, at, j.stiffness); get(b, at, j.drag); get(b, at, j.radius); get(b, at, j.gravity); j.colliders = ints(b, at);
+        bone(j.bone); if (j.parent >= (int)i || j.parent < -1) bad(); for (int c : j.colliders) if (c < 0 || (size_t)c >= r.colliders.size()) bad(); }
+    r.batches.resize(num(b, at)); for (auto& q : r.batches) { get(b, at, q.count); q.slot = ints(b, at); if (q.slot.empty() || q.slot.size() > 32) bad(); for (int s : q.slot) { if (s >= JOINT) { if ((size_t)(s - JOINT) >= r.joints.size()) bad(); } else bone(s); }
+        auto body = [&](int s) { return s >= JOINT ? r.joints[s - JOINT].bone : s; }; for (size_t i = 0; i < q.slot.size(); i++) { size_t k = 0; while (body(q.slot[k]) != body(q.slot[i])) k++; q.same.push_back((int)k); } }
+    return r;
+}
+
+// Layouts: 0 = three rows of four; 1 = four rows of four; 2 = four columns of four (translation in the last register).
+size_t matrixStride(int l) { return l == 0 ? 12 : 16; }
+Xf readMatrix(const float* f, int l) { Xf x; if (l == 2) { for (int c = 0; c < 3; c++) x.m.c[c] = {f[c * 4], f[c * 4 + 1], f[c * 4 + 2]}; x.t = {f[12], f[13], f[14]}; } else { for (int c = 0; c < 3; c++) x.m.c[c] = {f[c], f[4 + c], f[8 + c]}; x.t = {f[3], f[7], f[11]}; } return x; }
+void writeMatrix(float* f, int l, const Xf& x) {
+    if (l == 2) { for (int c = 0; c < 3; c++) { f[c * 4] = x.m.c[c].x; f[c * 4 + 1] = x.m.c[c].y; f[c * 4 + 2] = x.m.c[c].z; } f[12] = x.t.x; f[13] = x.t.y; f[14] = x.t.z; }
+    else { for (int c = 0; c < 3; c++) { f[c] = x.m.c[c].x; f[4 + c] = x.m.c[c].y; f[8 + c] = x.m.c[c].z; } f[3] = x.t.x; f[7] = x.t.y; f[11] = x.t.z; } }
+static bool rigid(const float* f, int l) {
+    if (l == 1 && (f[12] != 0 || f[13] != 0 || f[14] != 0 || f[15] != 1)) return false;
+    float a = f[0] * f[0] + f[1] * f[1] + f[2] * f[2], b = f[4] * f[4] + f[5] * f[5] + f[6] * f[6]; if (!(a > .1f && a < 10) || !(std::fabs(a - b) < .04f * a)) return false;
+    float c = f[8] * f[8] + f[9] * f[9] + f[10] * f[10]; if (!(std::fabs(a - c) < .04f * a)) return false;
+    float x = f[0] * f[4] + f[1] * f[5] + f[2] * f[6], y = f[0] * f[8] + f[1] * f[9] + f[2] * f[10], z = f[4] * f[8] + f[5] * f[9] + f[6] * f[10]; float e = .02f * a; if (!(std::fabs(x) < e && std::fabs(y) < e && std::fabs(z) < e)) return false;
+    Xf m = readMatrix(f, l); return std::fabs(m.t.x) < 1e6f && std::fabs(m.t.y) < 1e6f && std::fabs(m.t.z) < 1e6f;
+}
+bool findPalette(const float* f, size_t n, const RigBatch& b, size_t from, Palette& out) {
+    size_t k = b.slot.size();
+    for (size_t at = from; at + 12 * k <= n; at += 4) for (int l = 0; l < 3; l++) {
+        size_t s = matrixStride(l); if (at + s * k > n) continue; if (!rigid(f + at, l)) continue;
+        if (l == 2 && !(f[at + 3] == 0 && f[at + 7] == 0 && f[at + 11] == 0)) continue;
+        // Slots that name the same body bone must hold the very same matrix: this is what makes the match certain.
+        // A bind pose at the origin looks the same in rows and columns, so it is left alone.
+        if (l) { bool moved = false; for (size_t i = 0; i < k; i++) { const float* m = f + at + s * i; moved |= m[3] != 0 || m[7] != 0 || m[11] != 0 || m[12] != 0 || m[13] != 0 || m[14] != 0; } if (!moved) continue; }
+        bool ok = true; for (size_t i = 1; ok && i < k; i++) { const float* m = f + at + s * i; ok = rigid(m, l) && (b.same[i] == (int)i || !memcmp(m, f + at + s * b.same[i], s * 4)); }
+        out = {at, l}; if (ok) return true;
+    }
+    return false;
+}
+
+Sim::Sim(Rig r) : rig(std::move(r)) { st.resize(rig.joints.size()); local.resize(rig.joints.size()); pose.resize(rig.bones); seen.resize(rig.bones); }
+void Sim::step(float dt) {
+    if (!any) { idle += dt; return; }
+    if (idle > .25) { for (auto& s : st) s.live = false; rootSeen = false; drift = {}; last = 0; } idle = 0; steps++;
+    dt = std::min(std::max(dt, .0005f), .1f);
+    V3 shift; Xf turn; bool relative = opt.movement <= 0, haveTurn = false; int R = rig.root;
+    if (seen[R]) { V3 now = pose[R] * rig.rootPos, was = rootPrev * rig.rootPos;
+        if (rootSeen) { V3 d = now - was; if (len(d) > 1) { for (auto& s : st) s.live = false; drift = {}; }
+            else if (relative) { M3 inv = rootPrev.m.inverse(); turn.m = pose[R].m * inv; turn.t = pose[R].t - turn.m * rootPrev.t; haveTurn = true; }
+            // Steady walking or running mostly carries the hair along; bobbing, starts and stops still move it.
+            else { float a = 1 - std::exp(-dt / .2f); drift = drift + (d * (1 / dt) - drift) * a; shift = drift * (dt * (1 - std::min(1.f, opt.movement))); } }
+        rootPrev = pose[R]; rootSeen = true; }
+    int n = std::max(1, (int)std::ceil(dt * 60 - .3f)); float h = dt / n, k = h * 60;
+    std::vector<Xf> S(rig.joints.size()); std::vector<char> ok(rig.joints.size());
+    for (int it = 0; it < n; it++) for (size_t i = 0; i < rig.joints.size(); i++) {
+        auto& j = rig.joints[i]; auto& s = st[i]; if (!seen[j.bone]) { s.live = false; continue; }
+        const Xf& body = pose[j.bone]; const Xf& P = j.parent >= 0 && ok[j.parent] ? S[j.parent] : body; float size = len(body.m.c[1]);
+        V3 head = P * j.head, rest = P.m * (j.tail - j.head); float L = len(rest); V3 axis = norm(rest);
+        if (!s.live || len(head - s.head) > 1) { s.cur = s.prev = head + rest; s.live = true; }
+        else if (!it) { if (haveTurn) { s.cur = turn * s.cur; s.prev = turn * s.prev; } else { s.cur = s.cur + shift; s.prev = s.prev + shift; } }
+        s.head = head; float was = it ? h : last > 0 ? last : h, ratio = std::min(2.f, std::max(.5f, h / was));
+        V3 down = relative ? body.m * j.gravity * (1 / std::max(size, .01f)) : j.gravity;
+        V3 next = s.cur + (s.cur - s.prev) * (std::pow(1 - j.drag, k) * ratio) + (axis * (j.stiffness / std::max(.05f, opt.strength)) + down) * (h * k * size);
+        auto hold = [&] { V3 d = next - head; next = head + (len(d) > 1e-6f ? norm(d) : axis) * L; }; hold();
+        for (int ci : j.colliders) { auto& c = rig.colliders[ci]; if (!seen[c.bone]) continue; const Xf& B = pose[c.bone]; float cs = len(B.m.c[1]); V3 a = B * c.a, ab = B * c.b - a, d = next - a; float q = dot(ab, ab);
+            if (q > 1e-12f) d = d - ab * std::min(1.f, std::max(0.f, dot(ab, d) / q)); float l = len(d); if (l < 1e-6f) continue;
+            float gap = c.inside ? c.radius * cs - j.radius * size - l : l - (c.radius * cs + j.radius * size); if (gap < 0) { next = next + d * ((c.inside ? gap : -gap) / l); hold(); } }
+        if (!(dot(next, next) < 1e12f)) { next = head + rest; s.cur = next; }
+        s.prev = s.cur; s.cur = next;
+        Xf& o = S[i]; o.m = rotBetween(rest, next - head) * P.m; o.t = head - o.m * j.head; ok[i] = 1;
+    }
+    last = h;
+    for (size_t i = 0; i < S.size(); i++) if (ok[i]) { const Xf& b = pose[rig.joints[i].bone]; M3 inv = b.m.inverse(); local[i] = {inv * S[i].m, inv * (S[i].t - b.t)}; }
+    std::fill(seen.begin(), seen.end(), 0); any = false;
+}

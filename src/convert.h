@@ -2,6 +2,7 @@
 #pragma once
 #include "par.h"
 #include "vrm.h"
+#include "physics.h"
 struct Options { int texSize = 2048; float heightAdjust = 1; };
 struct Atlas { Bytes opaque, alpha; /* DDS files */ };
 struct OutTri { u32 v[3]; };                               // indices into OutMesh::verts
@@ -13,4 +14,5 @@ bool isGmd(const Bytes& b);
 float gmdHeight(const Bytes& gmd);                         // 0 if it cannot be measured
 Bytes convertSkeleton(const Bytes& gmd, const Prepared& P, const std::string& newName);
 // All archives of one character folder, converted together. Returns indices of changed archives.
-std::vector<int> convertCharacter(std::vector<Par*>& pars, const Prepared& P);
+// Appends the description of the swinging parts to `physics`.
+std::vector<int> convertCharacter(std::vector<Par*>& pars, const Prepared& P, Bytes& physics);

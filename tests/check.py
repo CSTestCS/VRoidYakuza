@@ -54,7 +54,7 @@ def skinned(rots,skel,lod='[l0]'):
             for i in range(len(ns)-2):
                 a,b,c=ns[i:i+3]
                 if len({a,b,c})==3: ft.append((b,a,c) if i&1 else (a,b,c))
-            canon=lambda t:min((t[i],t[(i+1)%3],t[(i+2)%3]) for i in range(3)); assert [canon(t) for t in ft]==[canon(tuple(t)) for t in tr.tolist()]
+            canon=lambda t:min((t[i],t[(i+1)%3],t[(i+2)%3]) for i in range(3)); tr=np.array([t for t in tr.tolist() if len(set(t))==3]); assert [canon(t) for t in ft]==[canon(tuple(t)) for t in tr.tolist()]
             T.append((q,tr,v.uvs[0],m.attribute_set.texture_diffuse,m.attribute_set.shader.name[:4]=='sd_b',v.normal[:,:3]))
     return T
 I=skinned({},G); assert I, 'no avatar'; assert len(skinned({},G,'[l1]'))==len(I)

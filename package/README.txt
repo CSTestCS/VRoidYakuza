@@ -29,8 +29,10 @@ STEAM DECK / LINUX
 Set this as the game's launch option:  WINEDLLOVERRIDES="dinput8=n,b" %command%
 
 GOOD TO KNOW
-- The face does not move (no lip sync or expressions), and hair and skirts
-  move with the body instead of swinging.
+- Hair, skirts and loose clothing swing using the physics set up in VRoid
+  Studio. Too wild or too stiff? Change PhysicsStrength in settings.ini.
+  Physics=0 switches it off.
+- The face does not move (no lip sync or expressions).
 - In cutscenes, joints may sit where the original character's do, because the
   game shares that skeleton between characters.
 - If something looks wrong, see log.txt in the VRoidAvatar folder. If other

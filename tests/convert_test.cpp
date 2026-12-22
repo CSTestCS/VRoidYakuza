@@ -13,6 +13,7 @@ int main(int c, char** v) try {
     for (auto& p : ps) for (size_t i = 0; i < p.files.size(); i++) if (endsWith(p.files[i].name, ".gmd")) if (float h = gmdHeight(p.read(i))) P.targetHeight = h;
     printf("target %.4f\n", P.targetHeight);
     Par b(rd(v[2])); int i = b.find("c_cm_bone.gmd"); b.add("c_cm_bonv.gmd", convertSkeleton(b.read(i), P, "c_cm_bonv"), i); wr(out + "/bone.par", b.write());
-    for (int k : convertCharacter(pp, P)) wr(out + "/out" + std::to_string(k) + ".par", ps[k].write());
+    Bytes ph; for (int k : convertCharacter(pp, P, ph)) wr(out + "/out" + std::to_string(k) + ".par", ps[k].write());
+    wr(out + "/physics.bin", ph); for (size_t at = 0; at < ph.size();) { Rig r = Rig::load(ph, at); printf("rig: %zu joints %zu colliders %zu parts\n", r.joints.size(), r.colliders.size(), r.batches.size()); }
     return 0;
 } catch (std::exception& e) { printf("ERROR %s\n", e.what()); return 1; }

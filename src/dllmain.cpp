@@ -12,8 +12,9 @@
 #include <set>
 #include "../third_party/minhook/include/MinHook.h"
 #include "convert.h"
+#include "render.h"
 namespace fs = std::filesystem;
-static const char* VERSION = "1.0";
+static const char* VERSION = "1.1";
 static HMODULE self; static fs::path base; static std::mutex logMx, buildMx; static std::once_flag initOnce; static thread_local int busy = 0;
 struct Busy { Busy() { busy++; } ~Busy() { busy--; } };
 
@@ -24,7 +25,7 @@ static std::string utf8(const std::wstring& w) { int n = WideCharToMultiByte(CP_
 static std::string hex(u64 v) { char b[20]; snprintf(b, sizeof b, "%016llx", (unsigned long long)v); return b; }
 static u64 stampOf(const fs::path& p, u64 h) { auto n = p.wstring(); for (auto& c : n) { if (c == '/') c = '\\'; else if (c >= 'A' && c <= 'Z') c += 32; } u64 a[2] = {(u64)fs::file_size(p), (u64)fs::last_write_time(p).time_since_epoch().count()}; return fnv(a, 16, fnv(n.data(), n.size() * 2, h)); }
 
-static bool ready = false, ownProportions = true; static std::unique_ptr<Prepared> P; static fs::path avatarFile, cacheDir; static std::wstring notice; static Options opt; static float measured = 0;
+static bool ready = false, ownProportions = true; static std::unique_ptr<Prepared> P; static fs::path avatarFile, cacheDir; static std::wstring notice; static Options opt; static PhysicsOptions phys; static bool physics = true; static float measured = 0;
 static bool isPlayer(const std::wstring& folder) { return folder.size() >= 10 && folder[0] == 'c' && folder[1] == '_' && folder.compare(4, 6, L"_kiryu") == 0 && (folder.size() == 10 || folder[10] == '_'); }
 
 static void setup() {
@@ -34,7 +35,8 @@ static void setup() {
     logf("VRoid Avatar mod %s, game: %s", VERSION, utf8(exe.filename().wstring()).c_str());
     try {
         std::ifstream ini(base / "settings.ini"); std::string line; while (std::getline(ini, line)) { auto e = line.find('='); if (e == std::string::npos || line[0] == ';') continue; std::string k = lower(line.substr(0, e)); k.erase(k.find_last_not_of(" \t") + 1); double v = atof(line.c_str() + e + 1);
-            if (k == "texturesize" && (v == 1024 || v == 2048 || v == 4096)) opt.texSize = (int)v; if (k == "heightadjust" && v >= .5 && v <= 1.5) opt.heightAdjust = (float)v; if (k == "ownproportions") ownProportions = v != 0; }
+            if (k == "texturesize" && (v == 1024 || v == 2048 || v == 4096)) opt.texSize = (int)v; if (k == "heightadjust" && v >= .5 && v <= 1.5) opt.heightAdjust = (float)v; if (k == "ownproportions") ownProportions = v != 0; if (k == "physics") physics = v != 0; if (k == "physicsstrength" && v >= .1 && v <= 5) phys.strength = (float)v; if (k == "physicsmovement" && v >= 0 && v <= 1) phys.movement = (float)v; }
+        if (physics) setRenderOptions(phys); else { removeRenderHooks(); logf("physics: switched off in settings.ini"); }
         fs::file_time_type newest{}; for (auto& f : fs::directory_iterator(base)) if (f.is_regular_file() && lower(utf8(f.path().extension().wstring())) == ".vrm" && (avatarFile.empty() || f.last_write_time() > newest)) { avatarFile = f.path(); newest = f.last_write_time(); }
         if (avatarFile.empty()) { notice = L"No avatar found yet.\n\nExport your character from VRoid Studio as a .vrm file and put it in this folder:\n\n" + base.wstring() + L"\n\nThen start the game again. For now, the game will run normally."; logf("no .vrm file found"); return; }
         logf("avatar file: %s", utf8(avatarFile.filename().wstring()).c_str());
@@ -89,9 +91,10 @@ static std::wstring redirect(const wchar_t* name) {
         if (!fs::exists(out / "done")) {
             DWORD t = GetTickCount(); logf("converting %s", utf8(dir.wstring()).c_str()); std::vector<std::unique_ptr<Par>> own; std::vector<Par*> ps; std::vector<fs::path> names;
             for (auto& f : files) { Bytes b = readFile(f); if (!Par::looksLikePar(b)) continue; own.push_back(std::make_unique<Par>(std::move(b))); ps.push_back(own.back().get()); names.push_back(f.filename()); }
-            for (int i : convertCharacter(ps, prepared())) writeFile(out / lower(utf8(names[i].wstring())), ps[i]->write());
-            writeFile(out / "done", Bytes(1)); logf("done in %lu ms", GetTickCount() - t);
+            Bytes rigs; for (int i : convertCharacter(ps, prepared(), rigs)) writeFile(out / lower(utf8(names[i].wstring())), ps[i]->write());
+            writeFile(out / "done", rigs); logf("done in %lu ms", GetTickCount() - t);
         }
+        if (physics) try { Bytes rigs = readFile(out / "done"); if (!rigs.empty()) addRigs(rigs); } catch (std::exception& e) { logf("physics: %s", e.what()); }
         out /= leaf; return fs::exists(out) ? out.wstring() : L"";
     } catch (std::exception& e) { failed.insert(id); logf("ERROR: %s (original file will be used): %s", utf8(id).c_str(), e.what()); return L""; }
 }
@@ -133,6 +136,6 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID) {
     auto hook = [](const char* n, void* d, void** o) { MH_CreateHookApi(L"kernelbase", n, d, o); };
     hook("CreateFileW", (void*)hCreateW, (void**)&oCreateW); hook("CreateFileA", (void*)hCreateA, (void**)&oCreateA); hook("CreateFile2", (void*)hCreate2, (void**)&oCreate2);
     hook("GetFileAttributesExW", (void*)hAttrW, (void**)&oAttrW); hook("GetFileAttributesExA", (void*)hAttrA, (void**)&oAttrA); hook("FindFirstFileExW", (void*)hFindW, (void**)&oFindW);
-    MH_EnableHook(MH_ALL_HOOKS); if (HANDLE t = CreateThread(nullptr, 0, worker, nullptr, 0, nullptr)) CloseHandle(t);
+    installRenderHooks(phys); MH_EnableHook(MH_ALL_HOOKS); if (HANDLE t = CreateThread(nullptr, 0, worker, nullptr, 0, nullptr)) CloseHandle(t);
     return TRUE;
 }

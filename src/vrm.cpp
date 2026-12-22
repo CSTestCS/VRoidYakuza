@@ -79,9 +79,35 @@ Avatar loadVrm(const Bytes& file) {
     for (int b : std::initializer_list<int>{B_Hips, B_Spine, B_Head, B_LUpArm, B_LLoArm, B_LHand, B_LThigh, B_LShin, B_LFoot, B_LUpArm + SIDE, B_LLoArm + SIDE, B_LHand + SIDE, B_LThigh + SIDE, B_LShin + SIDE, B_LFoot + SIDE})
         if (!A.has[b]) fail("The VRM avatar is missing a required humanoid bone.");
     // Every other node (hair, skirt, accessories...) follows its closest humanoid ancestor.
+    // Hair and cloth joints (spring bones) are kept as joints of their own.
+    std::vector<int> nodeSwing(N, -1);
     // VRM 1.0 helper nodes that aim at a joint (sleeves, thighs) move with the limb leading to that joint.
-    auto boneOf = [&](int n) { for (; n >= 0; n = parent[n]) { if (nodeBone[n] >= 0) return nodeBone[n];
+    auto boneOf = [&](int n) { for (; n >= 0; n = parent[n]) { if (nodeBone[n] >= 0) return nodeBone[n]; if (nodeSwing[n] >= 0) return B_Count + nodeSwing[n];
         int src = nodes[n]["extensions"]["VRMC_node_constraint"]["constraint"]["aim"]["source"].i(); if ((size_t)src < N && nodeBone[src] >= 0 && boneParent(nodeBone[src]) >= 0) return boneParent(nodeBone[src]); } return (int)B_Hips; };
+    {
+        struct Src { int node, next; V3 tail; float stiffness, drag, gravity, radius; V3 down; std::vector<int> groups; }; std::vector<Src> src; std::vector<char> taken(N); std::vector<std::vector<int>> groups;
+        auto vec = [](const Json& j, V3 d) { return j.size() == 3 ? V3{j[0].f(), j[1].f(), j[2].f()} : j.t == Json::Obj ? V3{j["x"].f(), j["y"].f(), j["z"].f()} : d; };
+        auto usable = [&](int n) { return (size_t)n < N && nodeBone[n] < 0 && !taken[n]; };
+        auto collider = [&](int n, V3 a, V3 b, float r, bool inside) { if ((size_t)n >= N || !(r >= 0)) return -1; A.colliders.push_back({n, world[n] * a, world[n] * b, r * len(world[n].m.c[1]), inside}); return (int)A.colliders.size() - 1; };
+        auto add = [&](int n, V3 tail, const Json& p, const char* stiff, std::vector<int> gr) { if (!usable(n) || !(len(tail - world[n].t) > 1e-4f) || src.size() >= 4000) return; taken[n] = 1; auto lim = [](float v, float hi) { return v >= 0 ? std::min(v, hi) : 0; };
+            V3 down = norm(vec(p["gravityDir"], {0, -1, 0})); src.push_back({n, -1, tail, lim(p[stiff].f(1), 100), lim(p["dragForce"].f(.4f), 1), lim(p["gravityPower"].f(0), 100), lim(p["hitRadius"].f(0), 1) * len(world[n].m.c[1]), down, std::move(gr)}); };
+        if (auto& sb = g["extensions"]["VRMC_springBone"]) {
+            std::vector<int> ids; for (auto& c : sb["colliders"].a) { auto &s = c["shape"]["sphere"], &k = c["shape"]["capsule"]; V3 o; if (s) { o = vec(s["offset"], {}); ids.push_back(collider(c["node"].i(), o, o, s["radius"].f(), s["inside"].b())); } else if (k) ids.push_back(collider(c["node"].i(), vec(k["offset"], {}), vec(k["tail"], {}), k["radius"].f(), k["inside"].b())); else ids.push_back(-1); }
+            for (auto& q : sb["colliderGroups"].a) { groups.emplace_back(); for (auto& c : q["colliders"].a) if ((size_t)c.i() < ids.size() && ids[c.i()] >= 0) groups.back().push_back(ids[c.i()]); }
+            for (auto& s : sb["springs"].a) { std::vector<int> gr; for (auto& q : s["colliderGroups"].a) gr.push_back(q.i()); auto& js = s["joints"].a; for (size_t i = 0; i + 1 < js.size(); i++) { int t = js[i + 1]["node"].i(); if ((size_t)t < N) add(js[i]["node"].i(), world[t].t, js[i], "stiffness", gr); } }
+        } else if (auto& sa = x0["secondaryAnimation"]) {
+            // VRM 0.x: every descendant of the listed bones swings; the last one gets a 7 cm virtual tail. Collider offsets have z reversed.
+            for (auto& q : sa["colliderGroups"].a) { groups.emplace_back(); for (auto& c : q["colliders"].a) { V3 o = vec(c["offset"], {}); o.z = -o.z; int id = collider(q["node"].i(), o, o, c["radius"].f(), false); if (id >= 0) groups.back().push_back(id); } }
+            for (auto& s : sa["boneGroups"].a) { std::vector<int> gr, todo; for (auto& q : s["colliderGroups"].a) gr.push_back(q.i()); for (auto& b : s["bones"].a) todo.push_back(b.i());
+                while (!todo.empty()) { int n = todo.back(); todo.pop_back(); if (!usable(n)) continue; auto& ch = nodes[n]["children"].a; V3 up = parent[n] >= 0 ? world[n].t - world[parent[n]].t : V3{0, -1, 0}, tail = world[n].t + norm(up) * .07f; for (auto& c : ch) if ((size_t)c.i() < N) { tail = world[c.i()].t; break; }
+                    add(n, tail, s, "stiffiness", gr); for (auto& c : ch) if (taken[n]) todo.push_back(c.i()); } }
+        }
+        auto depth = [&](int n) { int d = 0; while ((n = parent[n]) >= 0) d++; return d; }; std::stable_sort(src.begin(), src.end(), [&](auto& a, auto& b) { return depth(a.node) < depth(b.node); });
+        for (size_t i = 0; i < src.size(); i++) nodeSwing[src[i].node] = (int)i;
+        for (auto& s : src) { AJoint j{world[s.node].t, s.tail, parent[s.node] >= 0 ? boneOf(parent[s.node]) : (int)B_Hips, 0, s.stiffness, s.drag, s.gravity, s.radius, s.down, {}}; if (nodeSwing[s.node] <= j.parent - B_Count) j.parent = B_Hips;
+            j.bone = A.body(j.parent); for (int q : s.groups) if ((size_t)q < groups.size()) j.colliders.insert(j.colliders.end(), groups[q].begin(), groups[q].end()); A.swing.push_back(std::move(j)); }
+        for (auto& c : A.colliders) c.bone = A.body(boneOf(c.bone));
+    }
 
     // Buffers.
     auto acc = [&](int ai, int comps, auto&& put) {
@@ -139,14 +165,14 @@ Avatar loadVrm(const Bytes& file) {
     for (size_t ni = 0; ni < N; ni++) {
         int mi = nodes[ni]["mesh"].i(); if (mi < 0) continue;
         auto& skin = g["skins"][(size_t)nodes[ni]["skin"].i()];
-        std::vector<Xf> jx; std::vector<u8> jb;
+        std::vector<Xf> jx; std::vector<u16> jb;
         if (skin) {
             size_t J = skin["joints"].size(); std::vector<float> ib(J * 16); for (size_t j = 0; j < J; j++) for (int k = 0; k < 4; k++) ib[j * 16 + k * 5] = 1;
             if (skin["inverseBindMatrices"]) acc(skin["inverseBindMatrices"].i(), 16, [&](size_t i, int k, double x) { if (i < J) ib[i * 16 + k] = (float)x; });
             for (size_t j = 0; j < J; j++) {
                 int nd = skin["joints"][j].i(); if ((size_t)nd >= N) fail("VRM: bad skin");
                 Xf b; for (int k = 0; k < 3; k++) b.m.c[k] = {ib[j * 16 + k * 4], ib[j * 16 + k * 4 + 1], ib[j * 16 + k * 4 + 2]}; b.t = {ib[j * 16 + 12], ib[j * 16 + 13], ib[j * 16 + 14]};
-                jx.push_back(world[nd] * b); jb.push_back((u8)boneOf(nd));
+                jx.push_back(world[nd] * b); jb.push_back((u16)boneOf(nd));
             }
         }
         auto& mesh = g["meshes"][(size_t)mi]; bool hairMesh = lower(mesh["name"].s + nodes[ni]["name"].s).find("hair") != std::string::npos;
@@ -168,11 +194,11 @@ Avatar loadVrm(const Bytes& file) {
                     AVert& q = A.verts[base + i]; q = {}; V3 p{P[i * 3], P[i * 3 + 1], P[i * 3 + 2]}, nn{Nn[i * 3], Nn[i * 3 + 1], Nn[i * 3 + 2]};
                     q.u = T[i * 2]; q.v = T[i * 2 + 1]; float sum = 0;
                     if (!jx.empty()) for (int k = 0; k < 4; k++) if (J[i * 4 + k] < jx.size() && W[i * 4 + k] > 0) sum += W[i * 4 + k];
-                    if (sum <= 0) { q.p = world[ni] * p; q.n = norm(world[ni].m.inverse().transposed() * nn); q.b[0] = (u8)boneOf((int)ni); q.w[0] = 1; continue; }
-                    float bw[B_Count] = {}; V3 pp, pn;
+                    if (sum <= 0) { q.p = world[ni] * p; q.n = norm(world[ni].m.inverse().transposed() * nn); q.b[0] = (u16)boneOf((int)ni); q.w[0] = 1; continue; }
+                    std::map<u16, float> bw; V3 pp, pn;
                     for (int k = 0; k < 4; k++) { u32 j = J[i * 4 + k]; float w = W[i * 4 + k] / sum; if (j >= jx.size() || w <= 0) continue; pp = pp + (jx[j] * p) * w; pn = pn + (jx[j].m * nn) * w; bw[jb[j]] += w; }
                     q.p = pp; q.n = norm(pn);
-                    int c = 0; for (int b = 0; b < B_Count && c < 4; b++) if (bw[b] > 0) { q.b[c] = (u8)b; q.w[c++] = bw[b]; }
+                    int c = 0; for (auto& x : bw) if (c < 4) { q.b[c] = x.first; q.w[c++] = x.second; }
                 }
             }
             size_t cnt = A.verts.size() - base; std::vector<u32> ix;
@@ -181,7 +207,7 @@ Avatar loadVrm(const Bytes& file) {
                 if (ix[i] >= cnt || ix[i + 1] >= cnt || ix[i + 2] >= cnt) fail("VRM: bad index");
                 if (ix[i] == ix[i + 1] || ix[i + 1] == ix[i + 2] || ix[i] == ix[i + 2]) continue;
                 ATri t{{base + ix[i], base + ix[i + 1], base + ix[i + 2]}, mat}; A.tris.push_back(t);
-                for (u32 k : t.i) { auto& q = A.verts[k]; topAll = std::max(topAll, q.p.y); low = std::min(low, q.p.y); int b = q.b[0];
+                for (u32 k : t.i) { auto& q = A.verts[k]; topAll = std::max(topAll, q.p.y); low = std::min(low, q.p.y); int b = A.body(q.b[0]);
                     if (b == B_Head && !hair) topSkin = std::max(topSkin, q.p.y);
                     if (b == B_LFoot || b == B_LToes || b == B_LFoot + SIDE || b == B_LToes + SIDE) sole = std::min(sole, q.p.y); }
             }
@@ -190,6 +216,6 @@ Avatar loadVrm(const Bytes& file) {
     if (A.tris.empty()) fail("The VRM avatar contains no visible mesh.");
     A.sole = sole < 1e8f ? sole : low; A.headTop = topSkin > A.joint[B_Head].y ? topSkin : topAll;
     if (!(A.headTop - A.sole > 0.05f)) fail("The VRM avatar has no measurable height.");
-    logf("avatar: %zu vertices, %zu triangles, %zu materials, height %.3f m (without hair)", A.verts.size(), A.tris.size(), A.mats.size(), A.headTop - A.sole);
+    logf("avatar: %zu vertices, %zu triangles, %zu materials, height %.3f m (without hair), %zu swinging joints, %zu colliders", A.verts.size(), A.tris.size(), A.mats.size(), A.headTop - A.sole, A.swing.size(), A.colliders.size());
     return A;
 }

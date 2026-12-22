@@ -79,19 +79,20 @@ static int findBone(const Gmd& g, int b) {
 static bool isHumanoid(const Gmd& g) { for (int b : {B_Hips, B_Spine, B_Chest, B_Head, B_LUpArm, B_LLoArm, B_LHand, B_LThigh, B_LShin, B_LFoot}) if (findBone(g, b) < 0 || (b >= B_LShoulder && findBone(g, b + SIDE) < 0)) return false; return true; }
 
 // The avatar, scaled and posed into the game's rest pose, with its own bone lengths.
-struct Fit { int node[B_Count]; M3 rot[B_Count]; V3 from[B_Count], to[B_Count]; float sx, sz, scale; std::map<int, V3> target;
+struct Fit { const Avatar* A = nullptr; int node[B_Count]; M3 rot[B_Count]; V3 from[B_Count], to[B_Count]; float sx, sz, scale; std::map<int, V3> target;
     V3 flip(V3 v) const { return {v.x * sx, v.y, v.z * sz}; }
-    V3 point(const AVert& a) const { V3 r, p = flip(a.p) * scale; for (int k = 0; k < 4; k++) if (a.w[k] > 0) r = r + (rot[a.b[k]] * (p - from[a.b[k]]) + to[a.b[k]]) * a.w[k]; return r; }
-    V3 dir(const AVert& a) const { V3 r, n = flip(a.n); for (int k = 0; k < 4; k++) if (a.w[k] > 0) r = r + rot[a.b[k]] * n * a.w[k]; return norm(r); } };
+    V3 at(int b, V3 v) const { return rot[b] * (flip(v) * scale - from[b]) + to[b]; }
+    V3 point(const AVert& a) const { V3 r; for (int k = 0; k < 4; k++) if (a.w[k] > 0) r = r + at(A->body(a.b[k]), a.p) * a.w[k]; return r; }
+    V3 dir(const AVert& a) const { V3 r, n = flip(a.n); for (int k = 0; k < 4; k++) if (a.w[k] > 0) r = r + rot[A->body(a.b[k])] * n * a.w[k]; return norm(r); } };
 
 static Fit fitAvatar(const Gmd& g, const Prepared& P) {
-    const Avatar& A = P.av; Fit F; V3 gp[B_Count];
+    const Avatar& A = P.av; Fit F; F.A = &A; V3 gp[B_Count];
     for (int b = 0; b < B_Count; b++) { F.node[b] = findBone(g, b); if (F.node[b] >= 0) gp[b] = g.nodes[F.node[b]].old.t; }
     // Match left/right and front/back between the two coordinate systems.
     auto sgn = [](float a, float b) { return a * b < 0 ? -1.f : 1.f; };
     F.sx = sgn(gp[B_LThigh].x - gp[B_LThigh + SIDE].x, A.joint[B_LThigh].x - A.joint[B_LThigh + SIDE].x);
     auto fwdG = [&] { return F.node[B_LToes] >= 0 ? gp[B_LToes].z - gp[B_LFoot].z : gp[B_LFoot].z * 0 + 1.f; };
-    float fa = 0; if (A.has[B_LToes]) fa = A.joint[B_LToes].z - A.joint[B_LFoot].z; else { float n = 0; for (auto& v : A.verts) if (v.b[0] == B_LFoot) { fa += v.p.z - A.joint[B_LFoot].z; n++; } if (n) fa /= n; }
+    float fa = 0; if (A.has[B_LToes]) fa = A.joint[B_LToes].z - A.joint[B_LFoot].z; else { float n = 0; for (auto& v : A.verts) if (A.body(v.b[0]) == B_LFoot) { fa += v.p.z - A.joint[B_LFoot].z; n++; } if (n) fa /= n; }
     F.sz = sgn(fwdG(), fa);
     F.scale = P.targetHeight * P.opt.heightAdjust / (A.headTop - A.sole);
     auto J = [&](int b) { return F.flip(A.joint[b]) * F.scale; };
@@ -116,7 +117,7 @@ static Fit fitAvatar(const Gmd& g, const Prepared& P) {
         } else { M3 base = L >= B_LThumb1 ? F.rot[p] : M3{}; F.rot[b] = rotBetween(base * da, dg) * base; }
     }
     // Stand on the floor.
-    float low = 1e9f, any = 1e9f; for (auto& v : A.verts) { float y = F.point(v).y; int b = v.b[0]; if (b >= B_RShoulder) b -= SIDE; any = std::min(any, y); if (b == B_LFoot || b == B_LToes) low = std::min(low, y); }
+    float low = 1e9f, any = 1e9f; for (auto& v : A.verts) { float y = F.point(v).y; int b = A.body(v.b[0]); if (b >= B_RShoulder) b -= SIDE; any = std::min(any, y); if (b == B_LFoot || b == B_LToes) low = std::min(low, y); }
     if (low > 1e8f) low = any;
     for (auto& t : F.to) t.y -= low;
     for (int b = 0; b < B_Count; b++) if (both(b)) F.target[F.node[b]] = F.to[b];
@@ -151,7 +152,7 @@ static Bytes solidDds(u8 r, u8 g, u8 b, u8 a) {
 static int attrTex(Gmd& g, size_t a, int slot) { return (int16_t)g.v(ATTR).r16(a * 128 + 32 + slot * 4 + 2); }
 
 // hasTex(name): the texture lives in this character's own archives, so it can be replaced without touching anyone else.
-static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const std::function<bool(const std::string&)>& hasTex, std::vector<TexUse>& uses) {
+static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const std::function<bool(const std::string&)>& hasTex, std::vector<TexUse>& uses, Rig& rig) {
     Gmd g(f); const Avatar& A = P.av; Fit F; bool human = isHumanoid(g);
     if (human) { F = fitAvatar(g, P); g.moveJoints(F.target); } else if (visible) fail("model has no humanoid skeleton");
     size_t nm = g.count(MESH), na = g.count(ATTR), nv = g.count(VBUF); std::vector<MeshRef> M; for (size_t i = 0; i < nm; i++) M.push_back(meshAt(g, i));
@@ -207,6 +208,14 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const
         for (auto& v : P.mesh.verts) { auto& a = A.verts[v.src]; V3 p = F.point(a), n = F.dir(a); if (v.flip) p = p - n * .0008f; /* keep inner faces from flickering through */ pos.push_back(p); nor.push_back(v.flip ? n * -1 : n); bmin = {std::min(bmin.x, p.x), std::min(bmin.y, p.y), std::min(bmin.z, p.z)}; bmax = {std::max(bmax.x, p.x), std::max(bmax.y, p.y), std::max(bmax.z, p.z)}; }
         // Nearest bone both skeletons share, as a game matrix index.
         int mtx[B_Count]; for (int b = 0; b < B_Count; b++) { int q = b; while (q >= 0 && !(A.has[q] && F.node[q] >= 0)) q = boneParent(q); if (q < 0) q = B_Hips; mtx[b] = g.nodes[F.node[q]].matrix; if (mtx[b] < 0) fail("GMD: bone without matrix"); }
+        // Swinging joints use a bone slot of their own that names the body bone they hang from.
+        auto bone = [&](int b) { return b < B_Count ? mtx[b] : JOINT + b - B_Count; }; auto matrixOf = [&](int s) { return s < JOINT ? s : mtx[A.swing[s - JOINT].bone]; };
+        std::map<int, int> dense; auto num = [&](int m) { return dense.emplace(m, (int)dense.size()).first->second; };
+        rig.root = num(mtx[B_Hips]); rig.rootPos = F.to[B_Hips];
+        for (auto& c : A.colliders) rig.colliders.push_back({num(mtx[c.bone]), F.at(c.bone, c.a), F.at(c.bone, c.b), c.radius * F.scale, c.inside});
+        for (auto& j : A.swing) rig.joints.push_back({F.at(j.bone, j.head), F.at(j.bone, j.tail), j.parent >= B_Count ? j.parent - B_Count : -1, num(mtx[j.bone]), j.stiffness * F.scale, j.drag, j.radius * F.scale, F.flip(j.down) * (j.gravity * F.scale), j.colliders});
+        // Part sizes double as fingerprints for finding the parts again while the game draws them.
+        std::set<u32> sizes; u32 mark = (u32)(fnv(f.data(), f.size()) % 61);
         bool wide = g.h().r32(FLAGS + 20) & 0x80000000u;
         // One holder object per level of detail ("[l0]name", "[l1]name", ...).
         std::map<std::string, std::pair<u32, std::pair<u32, u32>>> holders;
@@ -223,18 +232,19 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const
             while (t < tris.size()) {          // batches of at most 32 bones and 65k vertices
                 std::vector<int> pal; std::map<u32, u32> remap; std::vector<u32> vs, idx;
                 for (; t < tris.size(); t++) { std::vector<int> add; int nv2 = 0;
-                    for (u32 v : tris[t].v) { if (!remap.count(v)) nv2++; auto& q = A.verts[P.mesh.verts[v].src]; for (int k = 0; k < 4; k++) if (q.w[k] > 0) { int m = mtx[q.b[k]]; if (std::find(pal.begin(), pal.end(), m) == pal.end() && std::find(add.begin(), add.end(), m) == add.end()) add.push_back(m); } }
+                    for (u32 v : tris[t].v) { if (!remap.count(v)) nv2++; auto& q = A.verts[P.mesh.verts[v].src]; for (int k = 0; k < 4; k++) if (q.w[k] > 0) { int s = bone(q.b[k]); for (int m : {matrixOf(s), s}) if (std::find(pal.begin(), pal.end(), m) == pal.end() && std::find(add.begin(), add.end(), m) == add.end()) add.push_back(m); } }
                     if (pal.size() + add.size() > 32 || vs.size() + nv2 > 60000) break;
                     pal.insert(pal.end(), add.begin(), add.end());
                     for (int k = 0; k < 3; k++) { u32 v = tris[t].v[reverse ? 2 - k : k]; auto r = remap.emplace(v, (u32)vs.size()); if (r.second) vs.push_back(v); idx.push_back(r.first->second); } }
-                u32 listO = (u32)mlist.size(); if (wide) { mlist.resize(listO + 2 + 2 * pal.size()); View w{mlist, g.be}; w.w16(listO, (u16)pal.size()); for (size_t i = 0; i < pal.size(); i++) w.w16(listO + 2 + 2 * i, (u16)pal[i]); } else { mlist.push_back((u8)pal.size()); for (int p : pal) mlist.push_back((u8)p); }
+                for (u32 e = sizes.empty() ? mark : 0; e || sizes.count((u32)idx.size()); e -= e > 0) idx.insert(idx.end(), 3, idx.back()); sizes.insert((u32)idx.size());
+                u32 listO = (u32)mlist.size(); if (wide) { mlist.resize(listO + 2 + 2 * pal.size()); View w{mlist, g.be}; w.w16(listO, (u16)pal.size()); for (size_t i = 0; i < pal.size(); i++) w.w16(listO + 2 + 2 * i, (u16)matrixOf(pal[i])); } else { mlist.push_back((u8)pal.size()); for (int p : pal) mlist.push_back((u8)matrixOf(p)); }
                 u32 base = vcount[ref->vb]; auto& o = vout[ref->vb]; size_t at = o.size(); o.resize(at + vs.size() * st); View w{o, g.vbe}; vcount[ref->vb] += (u32)vs.size();
                 for (u32 v : vs) { auto& mv = P.mesh.verts[v]; auto& q = A.verts[mv.src]; memcpy(&o[at], proto.data(), st);
                     float p[3] = {pos[v].x, pos[v].y, pos[v].z}, uv[2] = {mv.u, mv.v}; V3 n = nor[v], tg = norm(cross(std::fabs(n.y) < .9f ? V3{0, 1, 0} : V3{1, 0, 0}, n)); float nn[3] = {n.x, n.y, n.z}, tt[3] = {tg.x, tg.y, tg.z};
                     for (int k = 0; k < 3; k++) { wrComp(w, at, l.pos, k, p[k]); wrComp(w, at, l.normal, k, l.normal.fmt > 1 ? nn[k] * .5f + .5f : nn[k]); if (l.tangent.n) wrComp(w, at, l.tangent, k, l.tangent.fmt > 1 ? tt[k] * .5f + .5f : tt[k]); }
                     for (int k = 0; k < 2; k++) wrComp(w, at, l.uv[0], k, uv[k]);
                     // Merge weights per matrix, then quantise so they still sum to exactly 1.
-                    int bi[4] = {}, c = 0; float bw[4] = {}; for (int k = 0; k < 4; k++) if (q.w[k] > 0) { int m = mtx[q.b[k]], s = (int)(std::find(pal.begin(), pal.end(), m) - pal.begin()), j = 0; while (j < c && bi[j] != s) j++; if (j == c) bi[c++] = s; bw[j] += q.w[k]; }
+                    int bi[4] = {}, c = 0; float bw[4] = {}; for (int k = 0; k < 4; k++) if (q.w[k] > 0) { int m = bone(q.b[k]), s = (int)(std::find(pal.begin(), pal.end(), m) - pal.begin()), j = 0; while (j < c && bi[j] != s) j++; if (j == c) bi[c++] = s; bw[j] += q.w[k]; }
                     int iw[4], sum = 0, big = 0; for (int k = 0; k < 4; k++) { iw[k] = (int)std::lround(bw[k] * 255); sum += iw[k]; if (bw[k] > bw[big]) big = k; } iw[big] += 255 - sum;
                     for (int k = 0; k < 4; k++) { wrComp(w, at, l.weight, k, iw[k] / 255.f); o[at + l.bone.off + k] = (u8)bi[k]; }
                     at += st; }
@@ -244,10 +254,11 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const
                 for (size_t i = 0; i < idx.size(); i += 3) { u32 x = idx[i], y = idx[i + 1], z = idx[i + 2]; if (i) { put(idx[i - 1] == 0xFFFFFFFF ? 0 : View{iout, g.be}.r16(iout.size() - 2)); if ((n + 1) & 1) std::swap(x, y); put(x); } put(x); put(y); put(z); }
                 om.seg[2] = n; om.seg[5] = (u32)iout.size() / 2; n = 0;
                 for (size_t i = 0; i < idx.size(); i += 3) { if (i) put(0xFFFF); put(idx[i]); put(idx[i + 1]); put(idx[i + 2]); }
-                om.seg[4] = n;
+                om.seg[4] = n; { RigBatch rb{{om.seg[0], om.seg[2], om.seg[4]}, {}, {}}; for (int s : pal) rb.slot.push_back(s < JOINT ? num(s) : s); rig.batches.push_back(rb); }
                 for (auto& h : holders) { om.node = h.second.second.first; om.obj = h.second.second.second; out.push_back(om); }
             }
         }
+        rig.bones = (u32)dense.size(); logf("  %zu parts, %zu swinging joints", rig.batches.size(), rig.joints.size());
     }
 
     // Write everything back. Meshes must be grouped by material.
@@ -264,7 +275,7 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const
     return g.save();
 }
 
-std::vector<int> convertCharacter(std::vector<Par*>& pars, const Prepared& P) {
+std::vector<int> convertCharacter(std::vector<Par*>& pars, const Prepared& P, Bytes& physics) {
     struct Item { int par, file; Bytes data; bool full; size_t verts; }; std::vector<Item> items; std::set<int> changed;
     for (size_t p = 0; p < pars.size(); p++) for (size_t i = 0; i < pars[p]->files.size(); i++) if (endsWith(lower(pars[p]->files[i].name), ".gmd")) {
         Item it{(int)p, (int)i, pars[p]->read(i), false, 0}; if (!isGmd(it.data)) continue; Gmd g(it.data); if (!g.count(MESH)) continue;
@@ -275,7 +286,7 @@ std::vector<int> convertCharacter(std::vector<Par*>& pars, const Prepared& P) {
     auto top = std::max_element(items.begin(), items.end(), [](auto& a, auto& b) { return a.verts < b.verts; }); if (!top->verts) fail("no humanoid model in this folder"); top->full = true;
     auto where = [&](const std::string& n) { for (size_t p = 0; p < pars.size(); p++) { int i = pars[p]->find(n + ".dds"); if (i >= 0) return std::make_pair((int)p, i); } return std::make_pair(-1, -1); };
     auto has = [&](const std::string& n) { return where(n).first >= 0; }; std::vector<TexUse> uses; int texPar = top->par; std::string beside = pars[top->par]->files[top->file].name;
-    for (auto& it : items) { logf(" %s: %s", pars[it.par]->files[it.file].name.c_str(), it.full ? "avatar" : "hidden"); pars[it.par]->replace(it.file, rebuildModel(it.data, P, it.full, has, uses)); changed.insert(it.par); }
+    for (auto& it : items) { logf(" %s: %s", pars[it.par]->files[it.file].name.c_str(), it.full ? "avatar" : "hidden"); Rig rig; pars[it.par]->replace(it.file, rebuildModel(it.data, P, it.full, has, uses, rig)); if (!rig.joints.empty()) rig.save(physics); changed.insert(it.par); }
     for (auto& u : uses) { Bytes d = u.role == 0 ? P.atlas.opaque : u.role == 1 ? P.atlas.alpha : u.role == 2 ? solidDds(128, 128, 255, 128) : solidDds(0, 255, 0, 255);
         auto w = where(u.name); if (w.first >= 0) { pars[w.first]->replace(w.second, std::move(d)); changed.insert(w.first); } else pars[texPar]->add(u.name + ".dds", std::move(d), pars[texPar]->find(beside)); }
     return {changed.begin(), changed.end()};
