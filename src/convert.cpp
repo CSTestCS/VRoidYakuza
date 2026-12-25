@@ -152,9 +152,10 @@ static Bytes solidDds(u8 r, u8 g, u8 b, u8 a) {
 static int attrTex(Gmd& g, size_t a, int slot) { return (int16_t)g.v(ATTR).r16(a * 128 + 32 + slot * 4 + 2); }
 
 // hasTex(name): the texture lives in this character's own archives, so it can be replaced without touching anyone else.
-static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const std::function<bool(const std::string&)>& hasTex, std::vector<TexUse>& uses, Rig& rig) {
+static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, bool bare, const std::function<bool(const std::string&)>& hasTex, std::vector<TexUse>& uses, Rig& rig) {
     Gmd g(f); const Avatar& A = P.av; Fit F; bool human = isHumanoid(g);
     if (human) { F = fitAvatar(g, P); g.moveJoints(F.target); } else if (visible) fail("model has no humanoid skeleton");
+    rig.tag = visible ? P.models++ % TAGS : 0;
     size_t nm = g.count(MESH), na = g.count(ATTR), nv = g.count(VBUF); std::vector<MeshRef> M; for (size_t i = 0; i < nm; i++) M.push_back(meshAt(g, i));
     std::vector<Layout> L; for (size_t i = 0; i < nv; i++) { L.push_back(parseLayout(vbFlags(g, (u32)i))); if (L[i].size != g.v(VBUF).r32(i * 32 + 24)) L[i].weight.n = 0; }
     View vd{g.s[VDATA], g.vbe}, vb = g.v(VBUF), ix = g.v(INDEX);
@@ -214,20 +215,20 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const
         rig.root = num(mtx[B_Hips]); rig.rootPos = F.to[B_Hips];
         for (int b = 0; b < B_Count; b++) if (A.has[b] && F.node[b] >= 0 && !dense.count(mtx[b])) num(mtx[b]);
         rig.bones.resize(dense.size()); for (int b = 0; b < B_Count; b++) { if (!(A.has[b] && F.node[b] >= 0)) continue; int p = boneParent(b); while (p >= 0 && !(A.has[p] && F.node[p] >= 0)) p = boneParent(p);
-            bool under = false; if (p >= 0) for (int n = F.node[b]; n >= 0; n = g.nodes[n].parent) under |= n == F.node[p]; int L = b >= B_RShoulder ? b - SIDE : b; rig.bones[num(mtx[b])] = {F.to[b], g.nodes[F.node[b]].old.t, p >= 0 ? num(mtx[p]) : -1, !under, L == B_LFoot ? 2u : L == B_LLoArm || L == B_LHand || L == B_LShin ? 1u : 0u}; }
+            bool under = false; if (p >= 0) for (int n = F.node[b]; n >= 0; n = g.nodes[n].parent) under |= n == F.node[p]; int L = b >= B_RShoulder ? b - SIDE : b; rig.bones[num(mtx[b])] = {F.to[b], g.nodes[F.node[b]].old.t, p >= 0 ? num(mtx[p]) : -1, !under, L == B_LFoot ? 2u : L == B_LLoArm || L == B_LHand || L == B_LShin ? 1u : L == B_LUpArm ? 3u : 0u}; }
         int marks[6] = {B_Hips, B_Head, B_LFoot, (int)B_LFoot + SIDE, B_LHand, (int)B_LHand + SIDE}; for (int& b : marks) b = mtx[A.has[b] && F.node[b] >= 0 ? b : (int)B_Hips]; for (int k = 0; k < 6; k++) rig.marks[k] = num(marks[k]);
         std::set<int> shown;      // body bones that some part already uses
         for (auto& c : A.colliders) rig.colliders.push_back({num(mtx[c.bone]), F.at(c.bone, c.a), F.at(c.bone, c.b), c.radius * F.scale, c.inside});
         for (auto& j : A.swing) rig.joints.push_back({F.at(j.bone, j.head), F.at(j.bone, j.tail), j.parent >= B_Count ? j.parent - B_Count : -1, num(mtx[j.bone]), j.stiffness * F.scale, j.drag, j.radius * F.scale, F.flip(j.down) * (j.gravity * F.scale), j.colliders});
         // Part sizes double as fingerprints for finding the parts again while the game draws them.
-        std::set<u32> sizes; u32 mark = (u32)(fnv(f.data(), f.size()) % 61);
+        std::set<u32> sizes; const u32 mark = rig.tag * 3, STEP = TAGS * 3;      // every model has its own remainder, so parts of two outfits are never mixed up
         bool wide = g.h().r32(FLAGS + 20) & 0x80000000u;
         // One holder object per level of detail ("[l0]name", "[l1]name", ...).
         std::map<std::string, std::pair<u32, std::pair<u32, u32>>> holders;
         for (auto& m : M) if (m.listN) { std::string n = g.nodes.at(m.node).name, key; if (!n.compare(0, 2, "[l")) key = n.substr(0, n.find(']') + 1); auto& h = holders[key]; if (m.count >= h.first) h = {m.count, {m.node, m.obj}}; }
 
         for (int kind = 0; kind < 2; kind++) {
-            auto& tris = kind ? P.mesh.alpha : P.mesh.opaque; if (tris.empty()) continue;
+            std::vector<OutTri> tris; for (auto& t : kind ? P.mesh.alpha : P.mesh.opaque) if (!bare || !P.top.count(t.mat)) tris.push_back(t); if (tris.empty()) continue;
             int a = tpl[kind] >= 0 ? tpl[kind] : tpl[0]; const MeshRef* ref = nullptr; for (auto& m : M) if ((int)m.attr == a && (!ref || m.count > ref->count)) ref = &m;
             const Layout& l = L[ref->vb]; size_t st = stride(ref->vb);
             // Everything the avatar does not define (vertex colours, extra UVs...) uses the template's median value.
@@ -241,7 +242,7 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const
                     if (pal.size() + add.size() > 24 || vs.size() + nv2 > 60000) break;
                     pal.insert(pal.end(), add.begin(), add.end());
                     for (int k = 0; k < 3; k++) { u32 v = tris[t].v[reverse ? 2 - k : k]; auto r = remap.emplace(v, (u32)vs.size()); if (r.second) vs.push_back(v); idx.push_back(r.first->second); } }
-                for (u32 e = sizes.empty() ? mark : 0; e || sizes.count((u32)idx.size()); e -= e > 0) idx.insert(idx.end(), 3, idx.back()); sizes.insert((u32)idx.size());
+                while (idx.size() % STEP != mark || sizes.count((u32)idx.size())) idx.insert(idx.end(), 3, idx.back()); sizes.insert((u32)idx.size());
                 // Unused slots carry the remaining body bones, so that the whole pose can be read while the game draws.
                 for (int s : pal) shown.insert(matrixOf(s)); for (auto& d : dense) if (pal.size() < 24 && !shown.count(d.first)) { pal.push_back(d.first); shown.insert(d.first); }
                 // Every list names six marker bones and then repeats two of them. Which two depends on the part, so that no list can be taken for another.
@@ -285,7 +286,7 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const
     return g.save();
 }
 
-std::vector<int> convertCharacter(std::vector<Par*>& pars, const Prepared& P, Bytes& physics) {
+std::vector<int> convertCharacter(std::vector<Par*>& pars, const Prepared& P, Bytes& physics, bool bare) {
     struct Item { int par, file; Bytes data; bool full; size_t verts; }; std::vector<Item> items; std::set<int> changed;
     for (size_t p = 0; p < pars.size(); p++) for (size_t i = 0; i < pars[p]->files.size(); i++) if (endsWith(lower(pars[p]->files[i].name), ".gmd")) {
         Item it{(int)p, (int)i, pars[p]->read(i), false, 0}; if (!isGmd(it.data)) continue; Gmd g(it.data); if (!g.count(MESH)) continue;
@@ -296,7 +297,7 @@ std::vector<int> convertCharacter(std::vector<Par*>& pars, const Prepared& P, By
     auto top = std::max_element(items.begin(), items.end(), [](auto& a, auto& b) { return a.verts < b.verts; }); if (!top->verts) fail("no humanoid model in this folder"); top->full = true;
     auto where = [&](const std::string& n) { for (size_t p = 0; p < pars.size(); p++) { int i = pars[p]->find(n + ".dds"); if (i >= 0) return std::make_pair((int)p, i); } return std::make_pair(-1, -1); };
     auto has = [&](const std::string& n) { return where(n).first >= 0; }; std::vector<TexUse> uses; int texPar = top->par; std::string beside = pars[top->par]->files[top->file].name;
-    for (auto& it : items) { logf(" %s: %s", pars[it.par]->files[it.file].name.c_str(), it.full ? "avatar" : "hidden"); Rig rig; pars[it.par]->replace(it.file, rebuildModel(it.data, P, it.full, has, uses, rig)); if (!rig.joints.empty()) rig.save(physics); changed.insert(it.par); }
+    for (auto& it : items) { logf(" %s: %s", pars[it.par]->files[it.file].name.c_str(), it.full ? "avatar" : "hidden"); Rig rig; pars[it.par]->replace(it.file, rebuildModel(it.data, P, it.full, bare, has, uses, rig)); if (!rig.joints.empty()) rig.save(physics); changed.insert(it.par); }
     for (auto& u : uses) { Bytes d = u.role == 0 ? P.atlas.opaque : u.role == 1 ? P.atlas.alpha : u.role == 2 ? solidDds(128, 128, 255, 128) : solidDds(0, 255, 0, 255);
         auto w = where(u.name); if (w.first >= 0) { pars[w.first]->replace(w.second, std::move(d)); changed.insert(w.first); } else pars[texPar]->add(u.name + ".dds", std::move(d), pars[texPar]->find(beside)); }
     return {changed.begin(), changed.end()};

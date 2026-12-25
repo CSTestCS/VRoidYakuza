@@ -4,9 +4,9 @@ import numpy as np
 from PIL import Image
 
 def cs(t): b=t.encode(); return (sum(b)&0xffff, b.ljust(30,b'\0'))
-def skeleton(left, fwd):
+def skeleton(left, fwd, arm=40, wide=.19):
     # name, parent, world position for the left side (x mirrored for right); arms hang at 40 degrees
-    a=math.radians(40); ca,sa=math.cos(a),math.sin(a); sh=(.19,1.50)
+    a=math.radians(arm); ca,sa=math.cos(a),math.sin(a); sh=(wide,1.50)
     arm=lambda d,z=0: (sh[0]+ca*d, sh[1]-sa*d, z)
     B=[('center_n',None,(0,0,0)),('center_c_n','center_n',(0,1.0,0)),('ketu_c_n','center_c_n',(0,.98,0)),('kosi_c_n','center_c_n',(0,1.08,0)),
        ('mune_c_n','kosi_c_n',(0,1.28,0)),('kubi_c_n','mune_c_n',(0,1.56,0)),('face_c_n','kubi_c_n',(0,1.64,.01)),('jaw_c_n','face_c_n',(0,1.66,.05))]
@@ -113,7 +113,7 @@ def par(files,be=True,ver=1):
     for i,(k,v) in enumerate(files):
         c=ver and i%2==0; s=sllz(v,ver) if c else v; t+=struct.pack(E+'5I3I',0x80000000 if c else 0,len(v),len(s),pos+len(d),32,0,0,7); d+=s; d+=b'\0'*(-len(d)%2048)
     return (o+t).ljust(pos,b'\0')+d
-def make(root, left=1, fwd=1, be=True, vbe=False, ver=1, rot=False):
+def make(root, left=1, fwd=1, be=True, vbe=False, ver=1, rot=False, second=0):
     B=skeleton(left,fwd); body,head=boxes(B); T=lambda d,n=None,m=None:[d,None,m,None,None,n,None,None]
     suit=('sd_o1dzt[vf_atos]',T('c_cm_kiryu_body_di','c_cm_kiryu_body_tn','dummy_multi'),body); face=('sd_o1dzt[skin]',T('c_cm_kiryu_face_di','dummy_nmap'),head)
     hair=('sd_b1dzt',T('c_cm_kiryu_hair_di'),[(b,tuple(np.array(a)-.005),tuple(np.array(c)+[.005,0,.005])) for b,a,c in head])
@@ -121,6 +121,9 @@ def make(root, left=1, fwd=1, be=True, vbe=False, ver=1, rot=False):
     extra=gmd('c_cm_kiryu_face',B,[('[l0]face',[face])],be,vbe,rot); sk=gmd('c_cm_bone',B,[('[l0]dummy',[face])],be,vbe,rot)
     os.makedirs(root+'/chara/w64/adv/c_cm_kiryu',exist_ok=True); os.makedirs(root+'/chara/w64/adv/c_cm_other',exist_ok=True); os.makedirs(root+'/chara_common',exist_ok=True)
     m=par({'c_cm_kiryu.gmd':main,'c_cm_kiryu_face.gmd':extra,'c_cm_kiryu_body_di.dds':dds((20,90,160,255)),'c_cm_kiryu_body_tn.dds':dds((9,9,9,9)),'c_cm_kiryu_face_di.dds':dds((200,170,150,255)),'c_cm_kiryu_hair_di.dds':dds((40,30,20,200))},be,ver)
+    if second:                 # a shirtless outfit with another rest pose
+        B2=skeleton(left,fwd,65,.23); b2,_=boxes(B2); os.makedirs(root+'/chara/w64/auth/c_at_kiryu_naked',exist_ok=True)
+        open(root+'/chara/w64/auth/c_at_kiryu_naked/mesh.par','wb').write(par({'c_at_kiryu_naked.gmd':gmd('c_at_kiryu_naked',B2,[('[l0]body',[(suit[0],suit[1],b2),face,hair])],be,vbe,rot),'c_cm_kiryu_body_di.dds':dds((20,90,160,255)),'c_cm_kiryu_face_di.dds':dds((200,170,150,255)),'c_cm_kiryu_hair_di.dds':dds((40,30,20,200))},be,ver))
     for p,d in (('chara/w64/adv/c_cm_kiryu/mesh.par',m),('chara/w64/adv/c_cm_other/mesh.par',m),('chara_common/bone.par',par({'c_am_bone.gmd':sk,'c_cm_bone.gmd':sk,'c_cw_bone.gmd':sk},be,ver))): open(root+'/'+p,'wb').write(d)
 if __name__=='__main__':
     a=dict(x.split('=') for x in sys.argv[2:]); make(sys.argv[1],**{k:int(v) for k,v in a.items()})

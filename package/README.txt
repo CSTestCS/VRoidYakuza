@@ -13,6 +13,22 @@ INSTALL
 
 The first time each outfit appears, loading takes a little longer.
 
+THROWING OFF THE TOP
+In some scenes the player character throws off his jacket or shirt. To choose
+what your avatar takes off:
+1. Start the game once with your avatar, then close it.
+2. Open VRoidAvatar\Clothing\Stays on. There is one picture per texture; the
+   orange area shows where the avatar wears it.
+3. Move the pictures that belong to the top into the folder "Thrown off".
+4. Start the game again. To undo it, move the pictures back.
+Until you choose something, the avatar stays dressed.
+VRoid Studio leaves out skin that is hidden under clothes when it exports, so
+there can be a hole where the top was. Choosing only the outer layer (a jacket
+over a shirt, for example) avoids that.
+If the top should also come off in another outfit: log.txt lists the outfits as
+"converting ..."; add a part of that name to ShirtlessOutfits in settings.ini,
+separated by a comma.
+
 CHANGE AVATAR
 Put another .vrm in the VRoidAvatar folder. The newest file is used.
 

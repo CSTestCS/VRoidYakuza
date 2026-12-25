@@ -21,7 +21,8 @@ static std::vector<u64> known; static std::atomic<LONGLONG> lastStep{0}, lastPre
 LONGLONG ticks() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 double seconds(LONGLONG d) { static double f = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return 1.0 / q.QuadPart; }(); return d * f; }
 void sayRunning(const char* api, int layout) { static const char* n[] = {"3 rows", "4 rows", "4 columns"}; logf("physics: running (%s, bone matrices found: %s)", api, n[layout]); }
-void saySkeleton(Sim& s) { static int told = -1; if (s.skeleton >= 0 && s.skeleton != told) { told = s.skeleton; static int n = 0; if (n++ < 10) logf(told ? "proportions: the game uses the original skeleton here, joints are moved to the avatar's own lengths" : "proportions: the game uses the avatar's skeleton here"); } }
+void saySkeleton(Sim& s) { static int told = -1; if (s.skeleton >= 0 && s.skeleton != told) { told = s.skeleton; static int n = 0; if (n++ < 10) logf(told ? "proportions: the game uses the original skeleton here (%d), joints are moved to the avatar's own lengths" : "proportions: the game uses the avatar's skeleton here", told); }
+    static u32 next = 0; static int lines = 0; if (s.shoulders[2] > 0 && frames >= next && lines < 6) { next = frames + 1200; lines++; logf("proportions: shoulders %.3f m apart in the game, %.3f after correction, %.3f in the avatar; bone scale %.3f to %.3f", s.shoulders[0], s.shoulders[1], s.shoulders[2], s.scales[0], s.scales[1]); } }
 
 void addRigs(const Bytes& b) {
     if (!enabled) return; u64 h = fnv(b.data(), b.size()); std::lock_guard<std::mutex> l(rigMx); if (std::find(known.begin(), known.end(), h) != known.end()) return; known.push_back(h);

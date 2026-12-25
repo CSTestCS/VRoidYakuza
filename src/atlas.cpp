@@ -143,8 +143,8 @@ static void paint(std::vector<u8>& px, int S, const std::vector<Cell>& cells, co
     std::vector<std::thread> th; for (unsigned t = 1; t < std::min(8u, std::max(1u, std::thread::hardware_concurrency())); t++) th.emplace_back(work); work(); for (auto& t : th) t.join();
 }
 
-Prepared prepareAvatar(const Bytes& vrm, const Options& opt) {
-    Prepared P; P.opt = opt; P.av = loadVrm(vrm); Avatar& A = P.av;
+Prepared prepareAvatar(const Bytes& vrm, const Options& opt, const std::function<void(Prepared&)>& early) {
+    Prepared P; P.opt = opt; P.av = loadVrm(vrm); if (early) early(P); Avatar& A = P.av;
     // Per triangle: remove texture repeats, decide solid / see-through / invisible.
     struct T { ATri t; float uv[3][2]; int kind, cell; };
     std::vector<T> ts; ts.reserve(A.tris.size()); std::vector<Cell> cells[2]; std::map<std::array<int, 8>, int> ids;      // solid and see-through surfaces have a texture each
@@ -194,7 +194,7 @@ Prepared prepareAvatar(const Bytes& vrm, const Options& opt) {
     std::map<std::tuple<u32, int, int, bool>, u32> vm; auto& O = P.mesh;
     std::stable_sort(ts.begin(), ts.end(), [&](const T& a, const T& b) { return a.kind != b.kind ? a.kind < b.kind : a.kind && A.mats[a.t.mat].queue < A.mats[b.t.mat].queue; });
     for (auto& q : ts) { Cell& c = cells[q.kind][q.cell]; float SW = (float)size[q.kind][0], SH = (float)size[q.kind][1], iw = c.img < 0 ? 16 : A.images[c.img].w, ih = c.img < 0 ? 16 : A.images[c.img].h;
-        for (int side = 0; side < (A.mats[q.t.mat].twoSided ? 2 : 1); side++) { OutTri t;
+        for (int side = 0; side < (A.mats[q.t.mat].twoSided ? 2 : 1); side++) { OutTri t; t.mat = q.t.mat;
             for (int j = 0; j < 3; j++) { float u = (c.x + (q.uv[j][0] * iw - c.X0) / (c.X1 - c.X0) * c.w) / SW, v = (c.y + (q.uv[j][1] * ih - c.Y0) / (c.Y1 - c.Y0) * c.h) / SH;
                 if (c.img < 0) { u = (c.x + c.w * .5f) / SW; v = (c.y + c.h * .5f) / SH; }
                 auto key = std::make_tuple(q.t.i[j], (int)std::lround(u * 262144), (int)std::lround(v * 262144), side == 1); auto it = vm.find(key);

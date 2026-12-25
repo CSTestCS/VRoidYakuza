@@ -53,29 +53,35 @@ bool findPalette(const float* f, size_t n, const RigBatch& b, size_t from, Palet
 }
 
 Sim::Sim(Rig r) : rig(std::move(r)) { st.resize(rig.joints.size()); local.resize(rig.joints.size()); size_t n = rig.bones.size(); pose.resize(n); good.resize(n); fix.resize(n); seen.resize(n); }
-void Sim::begin() { std::fill(seen.begin(), seen.end(), 0); for (auto& s : st) s.done = false; rootDone = false; any = false; }
+void Sim::begin() { if (!current) std::fill(seen.begin(), seen.end(), 0); for (auto& s : st) s.done = false; rootDone = false; any = false; stepKey = 0; }
+void Sim::use(u64 key) {
+    any = true; if (key == current) return; if (others.size() > 11) others.erase(others.begin()); others.push_back({current, pose, seen}); current = key;
+    for (size_t i = 0; i < others.size(); i++) if (others[i].key == key) { pose = std::move(others[i].pose); seen = std::move(others[i].seen); others.erase(others.begin() + i); return; } std::fill(seen.begin(), seen.end(), 0);
+}
+bool Sim::complete() const { if (!seen[rig.root]) return false; for (size_t i = 0; i < seen.size(); i++) if (seen[i] && rig.bones[i].parent >= 0 && !seen[rig.bones[i].parent]) return false; return true; }
 
-// If the game moved this model with the original character's skeleton, puts every joint back to the avatar's own bone lengths.
-void Sim::solve() {
-    size_t n = rig.bones.size(); for (size_t i = 0; i < n; i++) if (seen[i]) good[i] = pose[i];
+// Only the turning of each bone is taken from the game. Where the joints are follows from the avatar's own bone lengths alone,
+// so neither the original character's build nor where the hands ought to be has any influence.
+void Sim::settle() {
+    size_t n = rig.bones.size(); for (size_t i = 0; i < n; i++) if (seen[i]) good[i] = pose[i]; for (auto& f : fix) f = {};
     if (!opt.proportions || !seen[rig.root]) return;
-    int far = 0, all = 0; for (size_t i = 0; i < n; i++) { auto& b = rig.bones[i]; if (!b.kind || b.parent < 0 || !seen[i] || !seen[b.parent]) continue; all++; far += len(pose[i] * b.avatar - pose[b.parent] * b.avatar) > .004f; }
-    if (all >= 4) { float v = far * 2 > all ? 1.f : 0.f; foreign = votes++ ? foreign + (v - foreign) * .3f : v; } if (votes) skeleton = foreign > .5f;
-    if (skeleton != 1) { for (auto& f : fix) f = {}; return; }
-    std::vector<V3> J(n), K(n); std::vector<char> ok(n); float low = 1e9f, want = 1e9f, size = len(pose[rig.root].m.c[1]);
-    for (size_t i = 0; i < n; i++) { auto& b = rig.bones[i]; int p = b.parent; if (!seen[i]) { if (p >= 0 && ok[p]) { good[i] = good[p]; J[i] = good[p] * b.avatar; K[i] = pose[p] * b.original; } continue; }
-        const Xf& S = pose[i]; K[i] = S * b.avatar; ok[i] = 1;                                      // K: where the game put the joint
-        if (p < 0 || !(ok[p] || seen[p])) J[i] = K[i] + ((int)i == rig.root ? S.m * (b.avatar - b.original) : V3{});
-        else if (!b.loose) J[i] = good[p] * b.avatar;
-        else { M3 base = pose[p].m; J[i] = J[p] + rotBetween(base * (b.original - rig.bones[p].original), K[i] - K[p]) * (base * (b.avatar - rig.bones[p].avatar)); }
-        good[i].m = S.m; good[i].t = J[i] - S.m * b.avatar;
-        if (b.kind == 2) { low = std::min(low, J[i].y - b.avatar.y * size); want = std::min(want, K[i].y - b.original.y * size); } }
+    int far = 0, rest = 0, all = 0; for (size_t i = 0; i < n; i++) { auto& b = rig.bones[i]; if ((b.kind != 1 && b.kind != 2) || b.parent < 0 || !seen[i] || !seen[b.parent]) continue; all++; far += len(pose[i] * b.avatar - pose[b.parent] * b.avatar) > .004f; rest += len(pose[i] * b.original - pose[b.parent] * b.original) > .004f; }
+    if (all >= 4) { float v = far * 2 > all ? 1.f : 0.f; foreign = votes++ ? foreign + (v - foreign) * .3f : v; if (foreign > .5f && v > 0) ownRest = rest * 4 < all; } if (votes) skeleton = foreign > .5f ? 1 + ownRest : 0;
+    auto old = [&](const RigBone& b) { return skeleton ? b.original : b.avatar; };                     // the skeleton the game moves
+    std::vector<V3> J(n); float low = 1e9f, want = 1e9f, size = len(pose[rig.root].m.c[1]); V3 arm[2][2]; int arms = 0; scales[0] = 1e9f; scales[1] = 0;
+    for (size_t i = 0; i < n; i++) { auto& b = rig.bones[i]; int p = b.parent; if (!seen[i]) { if (p >= 0) good[i] = good[p]; continue; }
+        const Xf& S = pose[i]; V3 K = S * (skeleton == 2 ? b.original : b.avatar);                     // where the game put the joint
+        J[i] = p < 0 ? K + S.m * (b.avatar - old(b)) : good[p] * b.avatar;
+        for (int k = 0; k < 3; k++) { float l = len(S.m.c[k]); scales[0] = std::min(scales[0], l); scales[1] = std::max(scales[1], l); good[i].m.c[k] = norm(S.m.c[k]) * size; }
+        good[i].t = J[i] - good[i].m * b.avatar;
+        if (b.kind == 2) { low = std::min(low, J[i].y - b.avatar.y * size); want = std::min(want, K.y - old(b).y * size); } if (b.kind == 3 && arms < 2) { arm[arms][0] = K; arm[arms][1] = b.avatar; shoulders[1] = arms ? len(J[i] - armAt) : 0; armAt = J[i]; arms++; } }
+    if (arms == 2) { shoulders[0] = len(arm[0][0] - arm[1][0]); shoulders[2] = len(arm[0][1] - arm[1][1]) * size; }
     float up = low < 1e8f ? std::min(.5f, std::max(-.5f, want - low)) : 0;                           // the lower foot keeps its height above the ground
-    for (size_t i = 0; i < n; i++) { good[i].t.y += up; if (seen[i]) fix[i] = {{}, pose[i].m.inverse() * (good[i].t - pose[i].t)}; }
+    for (size_t i = 0; i < n; i++) { good[i].t.y += up; if (seen[i]) { M3 q = pose[i].m.inverse(); fix[i] = {q * good[i].m, q * (good[i].t - pose[i].t)}; } }
 }
 void Sim::advance(float dt) {
     if (!any) { idle += dt; return; }
-    solve(); if (!opt.swing) return;
+    settle(); if (!opt.swing) return;
     if (idle > .25) { for (auto& s : st) s.live = false; rootSeen = false; drift = {}; last = 0; } idle = 0; steps++;
     dt = std::min(std::max(dt, .0005f), .1f); int R = rig.root;
     if (!rootDone) { shift = {}; haveTurn = false; relative = opt.movement <= 0; }

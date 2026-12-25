@@ -17,7 +17,7 @@
 #include "render.h"
 void saveDiagnostic(const Bytes& b);
 namespace fs = std::filesystem;
-static const char* VERSION = "1.4";
+static const char* VERSION = "1.5";
 static HMODULE self; static fs::path base; static std::mutex logMx, buildMx; static std::once_flag initOnce; static thread_local int busy = 0;
 struct Busy { Busy() { busy++; } ~Busy() { busy--; } };
 
@@ -32,6 +32,7 @@ static u64 stampOf(const fs::path& p, u64 h) { auto n = p.wstring(); for (auto& 
 static bool ready = false, ownProportions = true; static std::unique_ptr<Prepared> P; static fs::path avatarFile, cacheDir; static std::wstring notice; static Options opt; static PhysicsOptions phys; static bool physics = true; static float measured = 0;
 static bool isPlayer(const std::wstring& folder) { return folder.size() >= 10 && folder[0] == 'c' && folder[1] == '_' && folder.compare(4, 6, L"_kiryu") == 0 && (folder.size() == 10 || folder[10] == '_') && folder.find(L"_boy") == std::wstring::npos; }
 static fs::path dataDir;
+static std::vector<std::string> bareNames{"naked"}; static bool isBare(const std::string& folder) { for (auto& n : bareNames) if (folder.find(n) != std::string::npos) return true; return false; }
 
 // ---- Files as the game sees them: loose on disk, or inside a large archive (data/chara.par holding ngen/adv/...) ----
 struct Item { std::wstring name; u64 stamp; std::function<Bytes()> read; };
@@ -51,21 +52,41 @@ static std::vector<Item> folderItems(const fs::path& dir) {
     std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.name < b.name; }); return v;
 }
 
+// ---- The removable top: one picture per texture, which the player sorts into two folders ------------------------------
+static fs::path keptOn() { return base / "Clothing" / "Stays on"; } static fs::path thrownOff() { return base / "Clothing" / "Thrown off"; }
+static bool wantPictures = false; static u64 avatarStamp = 0;
+static std::vector<std::string> pngs(const fs::path& d) { std::vector<std::string> v; std::error_code ec; if (fs::is_directory(d, ec)) for (auto& f : fs::directory_iterator(d)) if (f.is_regular_file() && lower(utf8(f.path().extension().wstring())) == ".png") v.push_back(utf8(f.path().filename().wstring())); std::sort(v.begin(), v.end()); return v; }
+static fs::path fromUtf8(const std::string& s) { int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), 0, 0); std::wstring w(n, 0); MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n); return w; }
+static bool picturesCurrent() { std::error_code ec; std::ifstream f(base / "Clothing" / "list.txt"); std::string l; return fs::is_directory(keptOn(), ec) && fs::is_directory(thrownOff(), ec) && std::getline(f, l) && l == hex(avatarStamp) && pngs(keptOn()).size() + pngs(thrownOff()).size() > 0; }
+static void sortClothes(Prepared& p) {
+    p.top.clear(); try {
+        auto G = listGarments(p.av, wantPictures);
+        if (wantPictures) { wantPictures = false; std::error_code ec; auto bare = [](const std::string& n) { size_t i = 0; while (i < n.size() && n[i] >= '0' && n[i] <= '9') i++; return n.substr(i); };
+            // A changed avatar gets new pictures; what was chosen before is kept where the names still match. Only pictures made here are removed.
+            std::set<std::string> chosen; { std::ifstream f(base / "Clothing" / "list.txt"); std::string l; std::getline(f, l); while (std::getline(f, l)) { if (l.empty() || l.find_first_of("/\\") != std::string::npos) continue; auto n = fromUtf8(l); if (fs::exists(thrownOff() / n, ec)) chosen.insert(bare(l)); fs::remove(thrownOff() / n, ec); fs::remove(keptOn() / n, ec); } }
+            fs::create_directories(keptOn()); fs::create_directories(thrownOff()); std::string list = hex(avatarStamp) + "\n"; for (auto& g : G) { auto n = g.name + ".png"; writeFile((chosen.count(bare(n)) ? thrownOff() : keptOn()) / fromUtf8(n), g.png); list += n + "\n"; }
+            writeFile(base / "Clothing" / "list.txt", Bytes(list.begin(), list.end())); logf("clothing: pictures of %zu textures are in VRoidAvatar\\Clothing", G.size()); }
+        std::string told; for (auto& n : pngs(thrownOff())) { size_t i = (size_t)atoi(n.c_str()); if (i < 1 || i > G.size()) continue; for (int m : G[i - 1].mats) p.top.insert(m); told += (told.empty() ? "" : ", ") + G[i - 1].name; }
+        bool left = false; for (auto& t : p.av.tris) left |= !p.top.count(t.mat); if (!left) { logf("clothing: every texture is in \"Thrown off\", so nothing would be left; the choice is ignored"); p.top.clear(); } else if (!told.empty()) logf("clothing: thrown off in shirtless scenes: %s", told.c_str());
+    } catch (std::exception& e) { logf("clothing: %s", e.what()); }
+}
+static Prepared& prepared();
 static void setup() {
     Busy g; wchar_t buf[MAX_PATH * 4]; GetModuleFileNameW(nullptr, buf, MAX_PATH * 4); fs::path exe = buf; GetModuleFileNameW(self, buf, MAX_PATH * 4); fs::path dll = buf;
     std::error_code ec; base = exe.parent_path() / L"VRoidAvatar"; if (!fs::is_directory(base, ec) && fs::is_directory(dll.parent_path() / L"VRoidAvatar", ec)) base = dll.parent_path() / L"VRoidAvatar";
     fs::create_directories(base, ec); fs::remove(base / "log.txt", ec); fs::remove(base / "diagnostic.bin", ec);
     logf("VRoid Avatar mod %s, game: %s", VERSION, utf8(exe.filename().wstring()).c_str());
     try {
-        std::ifstream ini(base / "settings.ini"); std::string line; while (std::getline(ini, line)) { auto e = line.find('='); if (e == std::string::npos || line[0] == ';') continue; std::string k = lower(line.substr(0, e)); k.erase(k.find_last_not_of(" \t") + 1); double v = atof(line.c_str() + e + 1);
+        std::ifstream ini(base / "settings.ini"); std::string line; while (std::getline(ini, line)) { auto e = line.find('='); if (e == std::string::npos || line[0] == ';') continue; std::string k = lower(line.substr(0, e)); k.erase(k.find_last_not_of(" \t") + 1); if (k == "shirtlessoutfits") { bareNames.clear(); std::string w; for (char c : lower(line.substr(e + 1)) + ",") if (c == ',') { if (!w.empty()) bareNames.push_back(w); w.clear(); } else if ((u8)c > ' ') w += c; } double v = atof(line.c_str() + e + 1);
             if (k == "maxtexturesize" && (v == 1024 || v == 2048 || v == 4096 || v == 8192)) opt.texSize = (int)v; if (k == "heightadjust" && v >= .5 && v <= 1.5) opt.heightAdjust = (float)v; if (k == "ownproportions") ownProportions = v != 0; if (k == "physics") physics = v != 0; if (k == "physicsstrength" && v >= .1 && v <= 5) phys.strength = (float)v; if (k == "physicsmovement" && v >= 0 && v <= 1) phys.movement = (float)v; }
         phys.swing = physics; phys.proportions = ownProportions; if (!physics) logf("physics: switched off in settings.ini"); if (physics || ownProportions) setRenderOptions(phys); else removeRenderHooks();
         fs::file_time_type newest{}; for (auto& f : fs::directory_iterator(base)) if (f.is_regular_file() && lower(utf8(f.path().extension().wstring())) == ".vrm" && (avatarFile.empty() || f.last_write_time() > newest)) { avatarFile = f.path(); newest = f.last_write_time(); }
         if (avatarFile.empty()) { notice = L"No avatar found yet.\n\nExport your character from VRoid Studio as a .vrm file and put it in this folder:\n\n" + base.wstring() + L"\n\nThen start the game again. For now, the game will run normally."; logf("no .vrm file found"); return; }
         logf("avatar file: %s", utf8(avatarFile.filename().wstring()).c_str());
+        avatarStamp = stampOf(avatarFile, fnv("clothes", 7)); wantPictures = !picturesCurrent(); if (wantPictures) prepared();
         // Target height: measured from the player's standard game model.
         for (auto d : {exe.parent_path() / "data", exe.parent_path() / "media" / "data", exe.parent_path().parent_path() / "data", exe.parent_path().parent_path() / "media" / "data"}) if (fs::is_directory(d / "chara", ec) || fs::is_directory(d / "chara_common", ec) || fs::exists(d / "chara.par", ec)) { dataDir = d; break; }
-        u64 key = stampOf(avatarFile, fnv(VERSION, strlen(VERSION))); key = fnv(&opt, sizeof opt, key); key = fnv(&ownProportions, 1, key);
+        u64 key = stampOf(avatarFile, fnv(VERSION, strlen(VERSION))); key = fnv(&opt, sizeof opt, key); key = fnv(&ownProportions, 1, key); for (auto& n : pngs(thrownOff())) { int i = atoi(n.c_str()); key = fnv(&i, 4, key); } for (auto& n : bareNames) key = fnv(n.c_str(), n.size() + 1, key);
         if (!dataDir.empty()) { for (auto sub : {"chara/ngen/adv/c_cm_kiryu", "chara/w64/adv/c_cm_kiryu", "chara/ngen/auth/c_cm_kiryu", "chara/ngen/auth/c_am_kiryu", "chara/w64/auth/c_cm_kiryu", "chara/w64/auth/c_am_kiryu", "chara/w64/auth/c_at_kiryu"}) { if (measured > 0) break; try { for (auto& it : folderItems(dataDir / fs::path(sub).make_preferred())) if (lower(utf8(it.name)) == "mesh.par") { Par p(it.read()); for (size_t i = 0; i < p.files.size(); i++) if (endsWith(lower(p.files[i].name), ".gmd")) measured = std::max(measured, gmdHeight(p.read(i))); } } catch (std::exception& e) { logf("height check: %s", e.what()); } } }
         else logf("game data folder not found next to the game program");
         if (measured < 1.6f || measured > 2.1f) { logf("using the standard height of 1.84 m (measured %.3f)", measured); measured = 1.84f; } else logf("target height %.3f m", measured);
@@ -74,7 +95,7 @@ static void setup() {
         ready = true;
     } catch (std::exception& e) { logf("ERROR: %s", e.what()); notice = L"The avatar could not be prepared, so the game will run normally.\n\nSee log.txt in the VRoidAvatar folder."; }
 }
-static Prepared& prepared() { if (!P) { DWORD t = GetTickCount(); P = std::make_unique<Prepared>(prepareAvatar(readFile(avatarFile), opt)); P->targetHeight = measured; logf("avatar prepared in %lu ms", GetTickCount() - t); } return *P; }
+static Prepared& prepared() { if (!P) { DWORD t = GetTickCount(); P = std::make_unique<Prepared>(prepareAvatar(readFile(avatarFile), opt, sortClothes)); logf("avatar prepared in %lu ms", GetTickCount() - t); } P->targetHeight = measured; return *P; }
 
 // The game names the player's skeleton with a fixed string in its program data. Pointing that string (in memory only)
 // at an extra skeleton gives the player the avatar's proportions while every other character keeps the original.
@@ -124,8 +145,9 @@ static std::wstring redirect(const wchar_t* name, bool logical) {
         if (!fs::exists(out / "done")) {
             DWORD t = GetTickCount(); logf("converting %s", utf8(dir.parent_path().filename().wstring() + L"/" + dir.filename().wstring()).c_str()); std::vector<std::unique_ptr<Par>> own; std::vector<Par*> ps; std::vector<fs::path> names;
             for (auto& f : files) { Bytes b = f.read(); if (!Par::looksLikePar(b)) continue; own.push_back(std::make_unique<Par>(std::move(b))); ps.push_back(own.back().get()); names.push_back(f.name); }
-            Bytes rigs; for (int i : convertCharacter(ps, prepared(), rigs)) writeFile(out / lower(utf8(names[i].wstring())), ps[i]->write());
-            writeFile(out / "done", rigs); logf("done in %lu ms", GetTickCount() - t);
+            std::string folder = lower(utf8(dir.filename().wstring())); bool bare = isBare(folder); auto& A = prepared(); fs::path tags = cacheDir / "models"; { std::ifstream f(tags); u32 n = 0; if (f >> n) A.models = n; } if (bare) logf(A.top.empty() ? "  shirtless outfit, but no picture is in Clothing\\Thrown off: the avatar stays dressed" : "  shirtless outfit: the avatar's top is off");
+            Bytes rigs; for (int i : convertCharacter(ps, A, rigs, bare)) writeFile(out / lower(utf8(names[i].wstring())), ps[i]->write());
+            { auto n = std::to_string(A.models); writeFile(tags, Bytes(n.begin(), n.end())); } writeFile(out / "done", rigs); logf("done in %lu ms", GetTickCount() - t);
         }
         if (physics || ownProportions) try { Bytes rigs = readFile(out / "done"); if (!rigs.empty()) addRigs(rigs); } catch (std::exception& e) { logf("physics: %s", e.what()); }
         out /= leaf; return fs::exists(out) ? out.wstring() : L"";

@@ -8,12 +8,16 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <algorithm>
+#include <condition_variable>
+#include <functional>
+#include <thread>
 #include <emmintrin.h>
 #include <smmintrin.h>
 #include <map>
 #include <set>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include "render_shared.h"
 typedef D3D12_GPU_VIRTUAL_ADDRESS VA;
 struct Stream { SIZE_T SizeInBytes; void* pPipelineStateSubobjectStream; };                   // D3D12_PIPELINE_STATE_STREAM_DESC
@@ -62,7 +66,7 @@ static ListState& stateOf(void* c) {
     { std::shared_lock<std::shared_mutex> l(listMx); auto i = lists.find(c); if (i != lists.end()) { lc = c; return *(ls = i->second.get()); } }
     std::unique_lock<std::shared_mutex> l(listMx); auto& p = lists[c]; if (!p) p = std::make_unique<ListState>(); lc = c; return *(ls = p.get());
 }
-static std::atomic<u64> nIndexed{0}, nPlain{0}, nIndirect{0}, nOurs{0}, nMissed{0}, nPatched{0}; static std::atomic<u32> biggest{0};
+static std::atomic<u64> nLists{0}, nWaited{0}, nSearch{0}; static double searchTime = 0; static u32 frameNo = 0; static std::atomic<u64> nIndexed{0}, nPlain{0}, nIndirect{0}, nOurs{0}, nMissed{0}, nPatched{0}; static std::atomic<u32> biggest{0};
 
 typedef ID3D12GraphicsCommandList CL; typedef ID3D12Device DV;
 #define HK(ret, name, ...) static Hook<ret STDMETHODCALLTYPE(__VA_ARGS__)> name
@@ -79,10 +83,14 @@ static inline void look(CL* c) { static thread_local void* was[5]; void** v = *(
 static void drawn(CL* c, UINT n) {
     nIndexed++; if (n > biggest) biggest = n; if (!wanted[n & 8191]) return;
     try { std::vector<std::pair<int, int>> hits; { std::lock_guard<std::mutex> l(rigMx); for (size_t s = 0; s < sims.size(); s++) for (size_t b = 0; b < sims[s]->rig.batches.size(); b++) { auto& q = sims[s]->rig.batches[b]; if (n == q.count[0] || n == q.count[1] || n == q.count[2]) hits.push_back({(int)s, (int)b}); } } if (hits.empty()) return;
+        { bool list = false; for (auto& h : hits) list |= sims[h.first]->rig.batches[h.second].count[0] == n; if (list) hits.erase(std::remove_if(hits.begin(), hits.end(), [&](auto& h) { return sims[h.first]->rig.batches[h.second].count[0] != n; }), hits.end()); }
         nOurs++; auto& S = stateOf(c); for (auto& h : hits) { Part p{h.first, h.second, {}, S.pso, S.sig}; std::copy(S.arg, S.arg + 32, p.arg); S.parts.push_back(p); } } catch (...) {}
 }
 // The memory a part's draw call can read. Tables are read as late as possible, because they may be filled in after the call.
 static std::vector<Range> rangesOf(const Part& p) {
+#ifdef SEARCH_ONLY                                          // test build: pretend the game hides its bone data
+    return {};
+#endif
     std::vector<Range> data; std::shared_lock<std::shared_mutex> l(heapMx);
     for (int i = 0; i < 32; i++) { auto& a = p.arg[i]; if (a.kind == 1 || a.kind == 3) data.push_back({a.v, 0, i, 0}); else if (a.kind == 2) { auto h = visible.upper_bound(a.v); if (h == visible.begin()) continue; --h; auto& H = *h->second; u64 k = (a.v - H.gpu) / H.step; for (u32 e = 0; e < 96 && k + e < H.count; e++) { auto v = H.v[(size_t)(k + e)]; if (v.va && v.size >= 96) data.push_back({v.va, v.size, i, e}); } } }
     return data;
@@ -126,23 +134,49 @@ template <int I> static HRESULT STDMETHODCALLTYPE dMkPsoS(DV* d, const Stream* q
 
 // ---- Just before submission --------------------------------------------------------------------------------------------
 struct Place { int arg; u32 entry; size_t at; int layout; }; static std::vector<Place> places;      // where matrices were found before
-static std::unordered_map<const u8*, u64> written; static u32 lastFrame = ~0u, searches = 0; static LONGLONG lastTime = 0, quietUntil = 0; static bool stepped = false;
+static u32 lastFrame = ~0u, searches = 0; static LONGLONG lastTime = 0, quietUntil = 0; static bool stepped = false;
 struct Found { u8* at; int layout, sim, batch; std::vector<float> m; };
 
 // Second way: look for the bone lists in all memory the game writes for the graphics card. Every list of the avatar
 // repeats some matrices in a fixed pattern, which other data does not.
-struct Key { int sim, batch, a, b; }; struct Zone { u64 lo, hi; };
-static std::map<VA, Zone> zones; static VA scanAt = 0; static u64 scanOff = 0, scanned = 0; static u32 sweeps = 0; static LONGLONG scanRest = 0;
+struct Key { int sim, batch, a, b; }; struct Spot { u8* at; int key, layout; };      // layout -1: already corrected
+// Where lists were found: which offsets within 256 bytes they start at, and which stretches of the buffer recent frames used.
+struct Home { struct Span { u32 frame; u64 lo, hi; }; std::vector<Span> recent; u64 advance = 0; std::map<u32, int> phases; };
+static std::map<VA, Home> homes; static u32 fullLeft = 120, nFull = 0; static int foundLayout = -1; static VA scanAt = 0; static u64 scanOff = 0, scanned = 0; static u32 sweeps = 0; static LONGLONG scanRest = 0;
 static bool certain(const float* f, size_t n, const RigBatch& b, int layout) {
     if (!isPalette(f, n, b, {0, layout})) return false; size_t st = matrixStride(layout); int other = 0, equal = 0, rep = 0;
     for (size_t i = 1; i < b.slot.size(); i++) { if (b.same[i] != (int)i) { rep++; continue; } other++; equal += !memcmp(f + st * i, f + st * (i - 1), st * 4); } return rep >= 1 && other >= 3 && equal * 2 < other;
 }
-template <class F> static void scan(const u8* p, u64 n, const std::vector<Key>& keys, F hit) {
-    constexpr size_t CH = 1 << 18, OV = 4096; alignas(16) static u8 buf[CH + OV]; const u8* q = (const u8*)(((size_t)p + 15) & ~(size_t)15); n -= std::min<u64>(n, q - p);
-    for (u64 o = 0; o < n; o += CH) { size_t len = (size_t)std::min<u64>(CH + OV, n - o) & ~(size_t)63; for (size_t i = 0; i < len; i += 64) for (int k = 0; k < 64; k += 16) _mm_store_si128((__m128i*)(buf + i + k), _mm_stream_load_si128((__m128i*)(q + o + i + k)));
-        const float* f = (const float*)buf; size_t N = len / 4; for (size_t i = 0; i + 12 <= N && i * 4 < CH; i += 4) { const float* m = f + i; float x = m[0] * m[0] + m[1] * m[1] + m[2] * m[2]; if (!(x > .25f && x < 4)) continue; float y = m[4] * m[4] + m[5] * m[5] + m[6] * m[6], z = m[0] * m[4] + m[1] * m[5] + m[2] * m[6]; if (!(std::fabs(x - y) < .02f * x && std::fabs(z) < .02f * x)) continue;
-            for (auto& k : keys) for (int st = 12; st <= 16; st += 4) { size_t a = i + (size_t)k.a * st, b = i + (size_t)k.b * st; if (std::max(a, b) + st > N || memcmp(f + a, f + b, 16)) continue; auto& B = sims[k.sim]->rig.batches[k.batch]; for (int l = st == 12 ? 0 : 1; l < (st == 12 ? 1 : 3); l++) if (certain(m, N - i, B, l)) { hit((u8*)q + o + i * 4, k, l); l = 3; } } } }
+// No vertex uses the last entry of a list, it only repeats a marker. Blanking it says "already corrected", in the data itself:
+// whatever happens to the memory afterwards, a list can never be corrected twice.
+static bool stamped(const float* f, const RigBatch& b, int layout) { size_t st = matrixStride(layout); const float* m = f + st * (b.slot.size() - 1); for (size_t i = 0; i < st; i++) if (m[i] != 0) return false;
+    std::vector<float> c(f, m + st); std::copy(f + st * b.same.back(), f + st * b.same.back() + st, c.begin() + (m - f)); return isPalette(c.data(), c.size(), b, {0, layout}); }
+constexpr size_t OVERLAP = 4096;
+static void scan(const u8* p, u64 n, const std::vector<Key>& keys, std::vector<Spot>& out, const std::vector<u32>& phases) {
+    constexpr size_t CH = 1 << 17; alignas(16) static thread_local u8 buf[CH + OVERLAP]; const u8* q = (const u8*)(((size_t)p + 15) & ~(size_t)15); n -= std::min<u64>(n, q - p);
+    auto test = [&](const float* m, size_t N, const u8* at, int onlyLayout) { float x = m[0] * m[0] + m[1] * m[1] + m[2] * m[2]; if (!(x > .25f && x < 4)) return; float y = m[4] * m[4] + m[5] * m[5] + m[6] * m[6], z = m[0] * m[4] + m[1] * m[5] + m[2] * m[6]; if (!(std::fabs(x - y) < .02f * x && std::fabs(z) < .02f * x)) return;
+        for (size_t w = 0; w < keys.size(); w++) { auto& k = keys[w]; for (int st = 12; st <= 16; st += 4) { if (onlyLayout >= 0 && (onlyLayout == 0) != (st == 12)) continue; auto& B = sims[k.sim]->rig.batches[k.batch]; if (B.slot.size() * st > N || (m[(size_t)k.a * st] == 0 && m[(size_t)k.a * st + 5] == 0 && m[(size_t)k.a * st + 1] == 0) || memcmp(m + (size_t)k.a * st, m + (size_t)k.b * st, 48)) continue;
+            if (st == 12 ? stamped(m, B, 0) : stamped(m, B, 1) || stamped(m, B, 2)) { out.push_back({(u8*)at, (int)w, -1}); continue; }
+            for (int l = st == 12 ? 0 : 1; l < (st == 12 ? 1 : 3); l++) if (certain(m, N, B, l)) { out.push_back({(u8*)at, (int)w, l}); break; } } } };
+    auto fetch = [&](const u8* from, u8* to, size_t len) { for (size_t i = 0; i < len; i += 64) for (int k = 0; k < 64; k += 16) _mm_store_si128((__m128i*)(to + i + k), _mm_stream_load_si128((__m128i*)(from + i + k))); };
+    // Once the layout is known only a few places have to be looked at.
+    if (!phases.empty()) { const u8* a = (const u8*)(((size_t)p + 255) & ~(size_t)255); size_t big = 0; for (auto& k : keys) big = std::max(big, sims[k.sim]->rig.batches[k.batch].slot.size() * matrixStride(foundLayout) * 4);
+        for (const u8* c = a; c + 256 <= q + n; c += 256) for (u32 ph : phases) { const u8* at = c + ph; if (at + 48 > q + n) continue; alignas(16) float h[12]; for (int k = 0; k < 3; k++) _mm_store_si128((__m128i*)(h + 4 * k), _mm_stream_load_si128((__m128i*)(at + 16 * k)));
+            float x = h[0] * h[0] + h[1] * h[1] + h[2] * h[2]; if (!(x > .25f && x < 4)) continue; float y = h[4] * h[4] + h[5] * h[5] + h[6] * h[6], z = h[0] * h[4] + h[1] * h[5] + h[2] * h[6]; if (!(std::fabs(x - y) < .02f * x && std::fabs(z) < .02f * x)) continue;
+            const u8* line = (const u8*)((size_t)at & ~(size_t)63); size_t skip = at - line, len = std::min<size_t>((skip + big + 63) & ~(size_t)63, q + n - line) & ~(size_t)63; if (len <= skip) continue; fetch(line, buf, len); test((const float*)(buf + skip), (len - skip) / 4, at, foundLayout); }
+        return; }
+    for (u64 o = 0; o < n; o += CH) { size_t len = (size_t)std::min<u64>(CH + OVERLAP, n - o) & ~(size_t)63; for (size_t i = 0; i < len; i += 64) for (int k = 0; k < 64; k += 16) _mm_store_si128((__m128i*)(buf + i + k), _mm_stream_load_si128((__m128i*)(q + o + i + k)));
+        const float* f = (const float*)buf; size_t N = len / 4; for (size_t i = 0; i + 12 <= N && i * 4 < CH; i += 4) test(f + i, N - i, q + o + i * 4, -1); }
 }
+// Reading memory meant for the graphics card is slow, so a few helpers share the work.
+class Helpers {
+    std::mutex m; std::condition_variable go, done; const std::function<void(int)>* job = nullptr; int next = 0, count = 0, busy = 0; bool started = false;
+    void run(std::unique_lock<std::mutex>& l) { while (job && next < count) { int i = next++; busy++; auto f = job; l.unlock(); try { (*f)(i); } catch (...) {} l.lock(); if (!--busy && next >= count) done.notify_all(); } }
+public:
+    void share(int n, const std::function<void(int)>& f) { std::unique_lock<std::mutex> l(m); if (!started) { started = true; int k = (int)std::min(5u, std::max(2u, std::thread::hardware_concurrency()) - 1); for (int i = 0; i < k; i++) std::thread([this] { std::unique_lock<std::mutex> l(m); for (;;) { go.wait(l, [this] { return job && next < count; }); run(l); } }).detach(); }
+        job = &f; next = 0; count = n; go.notify_all(); run(l); done.wait(l, [this] { return !busy && next >= count; }); job = nullptr; }
+};
+static Helpers& helpers() { static Helpers* h = new Helpers; return *h; }
 
 // If nothing works: everything needed to see how this game hands bones to the graphics card.
 template <class C> static void diagnose(const Part& p, const std::vector<Range>& data, C cpu) {
@@ -152,16 +186,15 @@ template <class C> static void diagnose(const Part& p, const std::vector<Range>&
     for (auto& r : data) { u64 room = 0; u8* q = cpu(r, room); u64 t[4] = {(u64)r.arg, r.entry, r.size, q ? room : 0}; put("range", t, sizeof t); if (q && o.size() < (6 << 20)) put("data", q, (size_t)std::min<u64>(room, 65536)); }
     std::vector<u64> m; for (auto& x : mem) { m.push_back(x.first); m.push_back(x.second.size); } put("memory", m.data(), m.size() * 8); saveDiagnostic(o);
 }
-static u64 sum(const std::vector<float>& m) { return fnv(m.data(), m.size() * 4); }
 static void submit(ID3D12CommandList* const* cl, UINT n) {
     std::vector<ListState*> ls; bool any = false; { std::shared_lock<std::shared_mutex> l(listMx); for (UINT i = 0; i < n; i++) { auto k = lists.find(cl[i]); if (k == lists.end()) continue; ls.push_back(k->second.get()); any |= !k->second->parts.empty(); } }
     static std::mutex cMx; static std::map<VA, Copy> recent; { std::lock_guard<std::mutex> l(cMx); for (auto s : ls) { for (auto& c : s->copies) recent[c.to] = c; s->copies.clear(); } if (recent.size() > 60000) recent.clear(); }
     if (!any) return; std::lock_guard<std::mutex> lr(rigMx); std::shared_lock<std::shared_mutex> lm(memMx);
-    u32 f = frames; LONGLONG now = ticks(); if (f != lastFrame || (!f && seconds(now - lastTime) > .006)) { lastFrame = f; stepped = false; for (auto& s : sims) s->begin(); }
+    u32 f = frames; LONGLONG now = ticks(); if (f != lastFrame || (!f && seconds(now - lastTime) > .006)) { lastFrame = f; stepped = false; frameNo++; for (auto& s : sims) s->begin(); }
     auto cpu = [&](const Range& r, u64& room) -> u8* { u8* p = reach(r.va, room); if (!p) { std::lock_guard<std::mutex> l(cMx); auto i = recent.upper_bound(r.va); if (i != recent.begin()) { --i; u64 o = r.va - i->first; if (o < i->second.size && (p = reach(i->second.from + o, room))) room = std::min(room, i->second.size - o); } } if (p && r.size) room = std::min(room, r.size); return p; };
-    std::vector<Found> found; std::set<const u8*> taken; std::vector<Part> open; bool any2 = false;
-    auto take = [&](u8* p, int layout, int sim, int batch) { auto& b = sims[sim]->rig.batches[batch]; size_t w = matrixStride(layout) * b.slot.size(); if (!taken.insert(p).second) return true; Found x{p, layout, sim, batch, {}}; x.m.resize(w); memcpy(x.m.data(), p, w * 4); auto o = written.find(p); if (o != written.end() && o->second == sum(x.m)) return true; if (!isPalette(x.m.data(), w, b, {0, layout})) { taken.erase(p); return false; } found.push_back(std::move(x)); return true; };
-    for (auto s : ls) { for (auto& part : s->parts) { if ((size_t)part.sim >= sims.size()) continue; auto& b = sims[part.sim]->rig.batches[part.batch]; size_t k = b.slot.size(); bool hit = false; std::vector<Range> data = rangesOf(part);
+    std::vector<Found> found; std::unordered_set<const u8*> taken; std::vector<Part> open; std::set<std::pair<int, int>> drawnNow; bool any2 = false; int done = 0;
+    auto take = [&](u8* p, int layout, int sim, int batch) { auto& b = sims[sim]->rig.batches[batch]; size_t w = matrixStride(layout) * b.slot.size(); if (taken.count(p)) return true; Found x{p, layout, sim, batch, {}}; x.m.resize(w); memcpy(x.m.data(), p, w * 4); if (stamped(x.m.data(), b, layout)) { taken.insert(p); done++; return true; } if (!isPalette(x.m.data(), w, b, {0, layout})) return false; taken.insert(p); found.push_back(std::move(x)); return true; };
+    for (auto s : ls) { for (auto& part : s->parts) { if ((size_t)part.sim >= sims.size()) continue; auto& b = sims[part.sim]->rig.batches[part.batch]; drawnNow.insert({part.sim, part.batch}); size_t k = b.slot.size(); bool hit = false; std::vector<Range> data = rangesOf(part);
             for (auto& pl : places) for (auto& r : data) if (r.arg == pl.arg && r.entry == pl.entry) { u64 room; u8* p = cpu(r, room); if (p && pl.at * 4 + matrixStride(pl.layout) * k * 4 <= room) hit |= take(p + pl.at * 4, pl.layout, part.sim, part.batch); }
             if (!hit && searches < 4000 && now >= quietUntil) { searches++;
                 for (auto& r : data) { u64 room; u8* p = cpu(r, room); if (!p) continue; size_t len = (size_t)std::min<u64>(room, r.size ? 65536 : 16384) / 4; std::vector<float> copy(len); memcpy(copy.data(), p, len * 4); Palette q;
@@ -169,25 +202,51 @@ static void submit(ID3D12CommandList* const* cl, UINT n) {
                 if (!hit && places.empty() && searches % 200 == 0) { quietUntil = now + (LONGLONG)(1 / seconds(1)); static int told = 0; if (told++ < 3) { std::string t; char x[96]; for (int i = 0; i < 32; i++) if (part.arg[i].kind) { snprintf(x, sizeof x, " %d=%s", i, part.arg[i].kind == 1 ? "constants" : part.arg[i].kind == 2 ? "table" : part.arg[i].kind == 3 ? "buffer" : "values"); t += x; } t += "; data:"; for (auto& r : data) { u64 room = 0; bool c = cpu(r, room); snprintf(x, sizeof x, " %d/%u:%llu%s", r.arg, r.entry, (unsigned long long)r.size, c ? "" : "(gpu only)"); if (t.size() < 1500) t += x; } logf("physics: no bone matrices bound directly for a part with %zu bones; arguments:%s", k, t.c_str()); } } }
             if (hit) { nPatched++; any2 = true; } else open.push_back(part); }
         s->parts.clear(); }
-    if (!open.empty() && !any2 && now >= scanRest) {
-        std::vector<Key> keys; for (auto& p : open) { auto& b = sims[p.sim]->rig.batches[p.batch]; bool dup = false; for (auto& k : keys) dup |= sims[k.sim]->rig.batches[k.batch].slot == b.slot; if (dup) continue; for (size_t i = b.slot.size(); i-- > 1;) if (b.same[i] != (int)i) { keys.push_back({p.sim, p.batch, (int)i, b.same[i]}); break; } }
-        size_t had = taken.size(); LONGLONG t0 = ticks(); auto late = [&](double ms) { return seconds(ticks() - t0) * 1000 > ms; };
-        auto in = [&](VA va, Mapped& m, u64 lo, u64 hi) { hi = std::min(hi, m.size); if (lo >= hi) return; scanned += hi - lo; scan(m.cpu + lo, hi - lo, keys, [&](u8* p, const Key& k, int l) { if (!take(p, l, k.sim, k.batch)) return; u64 o = p - m.cpu; auto z = zones.find(va); if (z == zones.end()) { if (zones.empty()) { sayRunning("Direct3D 12", l); logf("physics: bone matrices found by searching, %llu bytes into a buffer of %llu", (unsigned long long)o, (unsigned long long)m.size); } if (zones.size() < 8) zones[va] = {o, o}; } else { z->second.lo = std::min(z->second.lo, o); z->second.hi = std::max(z->second.hi, o); } }); };
-        for (auto& z : std::map<VA, Zone>(zones)) { auto m = mem.find(z.first); if (m == mem.end()) { zones.erase(z.first); continue; } const u64 M = 128 << 10; u64 lo = z.second.lo > M ? z.second.lo - M : 0; for (u64 o = lo & ~15ull; o < z.second.hi + M && !late(12); o += 1 << 20) in(z.first, m->second, o, std::min<u64>(o + (1 << 20) + 4096, z.second.hi + M)); }
-        // Not where it was: first look through the rest of the same buffers, then everywhere.
-        if (taken.size() == had) for (auto& z : std::map<VA, Zone>(zones)) { auto m = mem.find(z.first); if (m == mem.end()) continue; for (u64 o = 0; o < std::min<u64>(m->second.size, 64 << 20) && !late(25) && taken.size() == had; o += 1 << 20) in(z.first, m->second, o, o + (1 << 20) + 4096); }
-        if (taken.size() == had && !mem.empty()) { auto m = mem.lower_bound(scanAt); if (m == mem.end()) { m = mem.begin(); scanOff = 0; } if (m->first != scanAt) scanOff = 0;
-            while (!late(6)) { in(m->first, m->second, scanOff, scanOff + (1 << 20) + 4096); scanOff += 1 << 20; if (taken.size() != had) break; if (scanOff >= m->second.size) { scanOff = 0; if (++m == mem.end()) { m = mem.begin(); if (++sweeps % 6 == 0) { scanRest = now + (LONGLONG)(5 / seconds(1)); scanAt = m->first; static bool told = false; if (!told) { told = true; logf("physics: searched %llu MB in %zu buffers without finding the bone matrices; saving diagnostic.bin", (unsigned long long)(scanned >> 20), mem.size()); const Part* best = &open[0]; for (auto& p : open) if (sims[p.sim]->rig.batches[p.batch].slot.size() >= sims[best->sim]->rig.batches[best->batch].slot.size()) best = &p; diagnose(*best, rangesOf(*best), cpu); } break; } } } }
+    if (!open.empty() && !any2 && (now >= scanRest || !homes.empty())) {
+        std::vector<Key> keys; for (auto& p : open) { auto& b = sims[p.sim]->rig.batches[p.batch]; size_t i = b.slot.size() - 2; bool dup = b.slot.size() < 3; for (auto& k : keys) dup |= k.sim == p.sim && k.batch == p.batch; if (!dup) keys.push_back({p.sim, p.batch, (int)i, b.same[i]}); }
+        size_t had = taken.size(); LONGLONG t0 = ticks();
+        auto in = [&](VA va, Mapped& m, u64 lo, u64 hi, const std::vector<u32>& ph = {}) { hi = std::min(hi, m.size); if (lo >= hi) return; scanned += hi - lo; const u64 PIECE = 1 << 20; int n = (int)((hi - lo + PIECE - 1) / PIECE); std::vector<std::vector<Spot>> spots(n); const std::function<void(int)> piece = [&](int i) { u64 a = lo + i * PIECE; scan(m.cpu + a, std::min<u64>(PIECE + OVERLAP, hi - a), keys, spots[i], ph); }; if (ph.empty() || n > 8) helpers().share(n, piece); else for (int i = 0; i < n; i++) piece(i);
+            for (auto& v : spots) for (auto& x : v) { if (x.layout < 0) { if (taken.insert(x.at).second) done++; } else if (!take(x.at, x.layout, keys[x.key].sim, keys[x.key].batch)) continue; if (x.layout < 0) continue; u64 o = x.at - m.cpu; bool first = homes.empty(); if (homes.size() >= 8 && !homes.count(va)) continue; auto& h = homes[va]; h.phases[(u32)((size_t)x.at & 255)]++; foundLayout = x.layout; if (h.recent.empty() || h.recent.back().frame != frameNo) { h.recent.push_back({frameNo, o, o}); if (h.recent.size() > 4) h.recent.erase(h.recent.begin()); } auto& sp = h.recent.back(); sp.lo = std::min(sp.lo, o); sp.hi = std::max(sp.hi, o); if (first) { sayRunning("Direct3D 12", x.layout); logf("physics: bone matrices found by searching, %llu bytes into a buffer of %llu", (unsigned long long)(x.at - m.cpu), (unsigned long long)m.size); } } };
+        // The places the last few frames used, and the stretch the game is likely to write next. If anything is missing there, or now and
+        // then to be sure, the whole buffer is read.
+        auto missing = [&] { std::set<std::pair<int, int>> have; for (auto& x : found) have.insert({x.sim, x.batch}); for (auto& k : keys) if (!have.count({k.sim, k.batch})) return true; return false; };
+        std::vector<VA> gone; for (auto& h : homes) if (!mem.count(h.first)) gone.push_back(h.first); for (VA v : gone) homes.erase(v);
+        std::map<VA, Home> was; for (auto& h : homes) was.insert(h); bool everything = fullLeft > 0 || nSearch % 97 == 0; if (fullLeft) fullLeft--;
+        for (int round = 0; round < 2; round++) { if (round && !everything && !missing()) break; size_t before = found.size(); std::set<u64> known; for (auto& x : found) known.insert((u64)x.sim << 32 | x.batch);
+            for (auto& hh : was) { auto& m = mem.at(hh.first); auto& h = hh.second; u64 size = std::min<u64>(m.size, 256 << 20); std::vector<u32> ph; if (h.phases.size() <= 4 && foundLayout >= 0 && !(fullLeft > 60)) for (auto& x : h.phases) ph.push_back(x.first); 
+                if (round) { nFull++; in(hh.first, m, 0, size, ph); continue; }
+                std::vector<std::pair<u64, u64>> w; const u64 M = 64 << 10; auto add = [&](u64 lo, u64 hi) { if (hi > size) { w.push_back({0, std::min(hi - size, size)}); hi = size; } if (lo < hi) w.push_back({lo, hi}); }; for (auto& r : h.recent) add(r.lo > M ? r.lo - M : 0, r.hi + M); if (!h.recent.empty()) add(h.recent.back().hi, h.recent.back().hi + std::min<u64>(h.advance * 3 / 2 + (384 << 10), 24 << 20));
+                std::sort(w.begin(), w.end()); std::vector<std::pair<u64, u64>> j; for (auto& x : w) if (!j.empty() && x.first <= j.back().second) j.back().second = std::max(j.back().second, x.second); else j.push_back(x); for (auto& x : j) in(hh.first, m, x.first & ~255ull, x.second + OVERLAP, ph); }
+            // Copies the prediction overlooked: be thorough for a while.
+            if (round && before && !fullLeft && found.size() > before && homes.size()) for (size_t i = before; i < found.size(); i++) if (known.count((u64)found[i].sim << 32 | found[i].batch)) { fullLeft = 300; break; } }
+        for (auto& h : homes) { auto& r = h.second.recent; if (r.size() > 1 && r.back().frame == frameNo) { auto m = mem.find(h.first); u64 a = r[r.size() - 2].lo, b = r.back().lo, d = b >= a ? b - a : m != mem.end() ? b + m->second.size - a : 0; h.second.advance = d > h.second.advance ? d : h.second.advance - (h.second.advance - d) / 16; } }
+        searchTime += seconds(ticks() - t0); nSearch++;
+        // Nothing new for a while: look everywhere else, a little at a time. (Lists already corrected may be in use again, or just be old.)
+        static u32 quiet = 0; quiet = found.empty() ? quiet + 1 : 0;
+        if ((taken.size() == had || quiet > 30) && !mem.empty() && now >= scanRest) { auto m = mem.lower_bound(scanAt); if (m == mem.end()) { m = mem.begin(); scanOff = 0; } if (m->first != scanAt) scanOff = 0; const u64 PART = 8 << 20;
+            for (LONGLONG t1 = ticks(); seconds(ticks() - t1) < .006;) { in(m->first, m->second, scanOff, scanOff + PART + OVERLAP); scanOff += PART; if (!found.empty()) break; if (scanOff >= m->second.size) { scanOff = 0; if (++m == mem.end()) { m = mem.begin(); if (++sweeps % 6 == 0) { scanRest = now + (LONGLONG)(5 / seconds(1)); scanAt = m->first; static bool told = false; if (!told && homes.empty()) { told = true; logf("physics: searched %llu MB in %zu buffers without finding the bone matrices; saving diagnostic.bin", (unsigned long long)(scanned >> 20), mem.size()); const Part* best = &open[0]; for (auto& p : open) if (sims[p.sim]->rig.batches[p.batch].slot.size() >= sims[best->sim]->rig.batches[best->batch].slot.size()) best = &p; diagnose(*best, rangesOf(*best), cpu); } break; } } } }
             scanAt = m->first; }
         if (taken.size() != had) nPatched += open.size(); else nMissed += open.size();
     } else if (!any2) nMissed += open.size();
     if (found.empty()) return; direct12 = true;
-    for (auto& x : found) { auto& s = *sims[x.sim]; auto& b = s.rig.batches[x.batch]; size_t st = matrixStride(x.layout); bool real = false; for (size_t k = 0; k < b.slot.size(); k++) { Xf m = readMatrix(&x.m[st * k], x.layout); real |= len(m.t) > 1e-6f || std::fabs(m.m.c[0].x - 1) > 1e-6f; if (dot(m.m.c[0], cross(m.m.c[1], m.m.c[2])) < 0) { real = false; break; } }      // skip placeholders and mirror images
-        if (real) for (size_t k = 0; k < b.slot.size(); k++) if (b.slot[k] < JOINT) s.capture(b.slot[k], readMatrix(&x.m[st * k], x.layout)); }
+    // Memory can hold several poses at once: this frame's, one left over, the next one half written. They are told apart by the
+    // marker bones every list carries, and each is corrected by itself.
+    struct Group { int sim; u64 key; std::vector<size_t> items; bool real = true; }; std::vector<Group> groups;
+    for (size_t i = 0; i < found.size(); i++) { auto& x = found[i]; auto& b = sims[x.sim]->rig.batches[x.batch]; size_t st = matrixStride(x.layout); u64 h = 1 + x.layout; for (int m : b.mark) if (m >= 0) h = fnv(&x.m[st * m], st * 4, h); if (!h) h = 1;
+        Group* g = nullptr; for (auto& y : groups) if (y.sim == x.sim && y.key == h) g = &y; if (!g) { groups.push_back({x.sim, h, {}, true}); g = &groups.back(); } g->items.push_back(i);
+        Xf m = readMatrix(&x.m[st * b.same[b.slot.size() - 1]], x.layout); if (dot(m.m.c[0], cross(m.m.c[1], m.m.c[2])) < 0) g->real = false; }      // mirror images do not move time on
+    static std::map<u64, u32> waiting; if (waiting.size() > 200) waiting.clear(); std::vector<Group*> order;
+    for (auto& g : groups) { auto& s = *sims[g.sim]; s.use(g.key); for (size_t i : g.items) { auto& x = found[i]; auto& b = s.rig.batches[x.batch]; size_t st = matrixStride(x.layout); for (size_t k = 0; k < b.slot.size(); k++) if (b.slot[k] < JOINT) s.capture(b.slot[k], readMatrix(&x.m[st * k], x.layout)); }
+        // Half written: leave it for the next submission, unless it never gets any fuller or everything on screen is there.
+        if (!s.complete()) { bool full = true; for (auto& d : drawnNow) if (d.first == g.sim) { bool here = false; for (size_t i : g.items) here |= found[i].batch == d.second; full &= here; } auto w = waiting.emplace(g.key, frameNo); if (!full && w.first->second == frameNo) { nWaited += g.items.size(); continue; } }
+        order.push_back(&g); }
+    auto write = [&](Group& g) { auto& s = *sims[g.sim]; for (size_t i : g.items) { auto& x = found[i]; auto& b = s.rig.batches[x.batch]; size_t st = matrixStride(x.layout), n = b.slot.size(); for (size_t k = 0; k < n; k++) writeMatrix(&x.m[st * k], x.layout, s.apply(b.slot[k], readMatrix(&x.m[st * k], x.layout))); if (n > 2) std::fill(x.m.begin() + st * (n - 1), x.m.end(), 0.f); memcpy(x.at, x.m.data(), x.m.size() * 4); nLists++; } };
     static float dt = 1 / 60.f; if (!stepped) { dt = lastTime ? (float)seconds(now - lastTime) : 1 / 60.f; lastTime = now; stepped = true; }
-    for (auto& s : sims) if (s->any) { s->advance(dt); saySkeleton(*s); }
-    if (written.size() > 20000) written.clear();
-    for (auto& x : found) { auto& s = *sims[x.sim]; auto& b = s.rig.batches[x.batch]; size_t st = matrixStride(x.layout); for (size_t k = 0; k < b.slot.size(); k++) writeMatrix(&x.m[st * k], x.layout, s.apply(b.slot[k], readMatrix(&x.m[st * k], x.layout))); memcpy(x.at, x.m.data(), x.m.size() * 4); written[x.at] = sum(x.m); }
+    for (size_t q = 0; q < sims.size(); q++) { auto& s = *sims[q]; Group* lead = nullptr; size_t most = 0; for (auto g : order) if ((size_t)g->sim == q) most = std::max(most, g->items.size());
+        // Time moves on once per frame, with the fullest pose; of equals, the one written last.
+        if (most) { for (auto g : order) if ((size_t)g->sim == q && g->real && (s.stepKey ? g->key == s.stepKey : g->items.size() * 2 > most && (!lead || found[g->items.back()].at > found[lead->items.back()].at))) lead = g; }
+        if (lead) { s.use(lead->key); s.stepKey = lead->key; s.advance(dt); saySkeleton(s); write(*lead); }
+        for (auto g : order) if ((size_t)g->sim == q && g != lead) { s.use(g->key); s.settle(); write(*g); } }
 }
 static void hookList(CL* c);
 template <int I> static void STDMETHODCALLTYPE dExec(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* l) {
@@ -224,7 +283,7 @@ static DWORD WINAPI watch(LPVOID) {
             DV* d = nullptr; if (oCreate12 && SUCCEEDED(oCreate12(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(DV), (void**)&d)) && d) { hookDevice12(d); d->Release(); } }
         if (connected && nIndexed + nPlain + nIndirect > 20000) break; Sleep(10); }
     for (int i = 0; i < 6; i++) { Sleep(i ? 60000 : 20000); std::string t; { std::lock_guard<std::mutex> l(rigMx); for (auto& s : sims) for (auto& b : s->rig.batches) if (t.size() < 300) t += " " + std::to_string(b.count[0]); }
-        if (connected && (i < 3 || nPatched == 0 || i == 5)) logf("physics: %llu indexed, %llu plain, %llu indirect draws; avatar parts seen %llu, corrected %llu, missed %llu; frames %u; largest part drawn %u; avatar part sizes:%s", (unsigned long long)nIndexed, (unsigned long long)nPlain, (unsigned long long)nIndirect, (unsigned long long)nOurs, (unsigned long long)nPatched, (unsigned long long)nMissed, (unsigned)frames, (unsigned)biggest, t.c_str()); }
+        if (connected && (i < 3 || nPatched == 0 || i == 5)) logf("physics: %llu indexed, %llu plain, %llu indirect draws; avatar parts seen %llu, corrected %llu, missed %llu; bone lists corrected %llu, postponed %llu; %.1f ms per search (%u of %llu complete); frames %u; largest part drawn %u; avatar part sizes:%s", (unsigned long long)nIndexed, (unsigned long long)nPlain, (unsigned long long)nIndirect, (unsigned long long)nOurs, (unsigned long long)nPatched, (unsigned long long)nMissed, (unsigned long long)nLists, (unsigned long long)nWaited, nSearch ? searchTime * 1000 / nSearch : 0., (unsigned)nFull, (unsigned long long)nSearch, (unsigned)frames, (unsigned)biggest, t.c_str()); }
     return 0;
 }
 void install12() { hookModule(); if (HANDLE t = CreateThread(nullptr, 0, watch, nullptr, 0, nullptr)) CloseHandle(t); }
