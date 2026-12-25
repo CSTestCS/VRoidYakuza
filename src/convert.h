@@ -3,7 +3,7 @@
 #include "par.h"
 #include "vrm.h"
 #include "physics.h"
-struct Options { int texSize = 2048; float heightAdjust = 1; };
+struct Options { int texSize = 4096; float heightAdjust = 1; };
 struct Atlas { Bytes opaque, alpha; /* DDS files */ };
 struct OutTri { u32 v[3]; };                               // indices into OutMesh::verts
 struct OutVert { u32 src; float u, v; bool flip; };

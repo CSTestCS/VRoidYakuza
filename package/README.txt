@@ -37,8 +37,9 @@ GOOD TO KNOW
   Studio. Too wild or too stiff? Change PhysicsStrength in settings.ini.
   Physics=0 switches it off.
 - The face does not move (no lip sync or expressions).
-- In cutscenes, joints may sit where the original character's do, because the
-  game shares that skeleton between characters.
+- Because the avatar keeps its own proportions, hands may not quite meet
+  props or other characters in cutscenes and throws.
+- Texture quality: MaxTextureSize in settings.ini.
 - If something looks wrong, see log.txt in the VRoidAvatar folder. If other
   characters look distorted, set OwnProportions=0 in settings.ini.
 

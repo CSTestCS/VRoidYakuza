@@ -212,6 +212,10 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const
         auto bone = [&](int b) { return b < B_Count ? mtx[b] : JOINT + b - B_Count; }; auto matrixOf = [&](int s) { return s < JOINT ? s : mtx[A.swing[s - JOINT].bone]; };
         std::map<int, int> dense; auto num = [&](int m) { return dense.emplace(m, (int)dense.size()).first->second; };
         rig.root = num(mtx[B_Hips]); rig.rootPos = F.to[B_Hips];
+        for (int b = 0; b < B_Count; b++) if (A.has[b] && F.node[b] >= 0 && !dense.count(mtx[b])) num(mtx[b]);
+        rig.bones.resize(dense.size()); for (int b = 0; b < B_Count; b++) { if (!(A.has[b] && F.node[b] >= 0)) continue; int p = boneParent(b); while (p >= 0 && !(A.has[p] && F.node[p] >= 0)) p = boneParent(p);
+            bool under = false; if (p >= 0) for (int n = F.node[b]; n >= 0; n = g.nodes[n].parent) under |= n == F.node[p]; int L = b >= B_RShoulder ? b - SIDE : b; rig.bones[num(mtx[b])] = {F.to[b], g.nodes[F.node[b]].old.t, p >= 0 ? num(mtx[p]) : -1, !under, L == B_LFoot ? 2u : L == B_LLoArm || L == B_LHand || L == B_LShin ? 1u : 0u}; }
+        std::set<int> shown;      // body bones that some part already uses
         for (auto& c : A.colliders) rig.colliders.push_back({num(mtx[c.bone]), F.at(c.bone, c.a), F.at(c.bone, c.b), c.radius * F.scale, c.inside});
         for (auto& j : A.swing) rig.joints.push_back({F.at(j.bone, j.head), F.at(j.bone, j.tail), j.parent >= B_Count ? j.parent - B_Count : -1, num(mtx[j.bone]), j.stiffness * F.scale, j.drag, j.radius * F.scale, F.flip(j.down) * (j.gravity * F.scale), j.colliders});
         // Part sizes double as fingerprints for finding the parts again while the game draws them.
@@ -233,10 +237,13 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const
                 std::vector<int> pal; std::map<u32, u32> remap; std::vector<u32> vs, idx;
                 for (; t < tris.size(); t++) { std::vector<int> add; int nv2 = 0;
                     for (u32 v : tris[t].v) { if (!remap.count(v)) nv2++; auto& q = A.verts[P.mesh.verts[v].src]; for (int k = 0; k < 4; k++) if (q.w[k] > 0) { int s = bone(q.b[k]); for (int m : {matrixOf(s), s}) if (std::find(pal.begin(), pal.end(), m) == pal.end() && std::find(add.begin(), add.end(), m) == add.end()) add.push_back(m); } }
-                    if (pal.size() + add.size() > 32 || vs.size() + nv2 > 60000) break;
+                    if (pal.size() + add.size() > 30 || vs.size() + nv2 > 60000) break;
                     pal.insert(pal.end(), add.begin(), add.end());
                     for (int k = 0; k < 3; k++) { u32 v = tris[t].v[reverse ? 2 - k : k]; auto r = remap.emplace(v, (u32)vs.size()); if (r.second) vs.push_back(v); idx.push_back(r.first->second); } }
                 for (u32 e = sizes.empty() ? mark : 0; e || sizes.count((u32)idx.size()); e -= e > 0) idx.insert(idx.end(), 3, idx.back()); sizes.insert((u32)idx.size());
+                // Unused slots carry the remaining body bones, so that the whole pose can be read while the game draws.
+                for (int s : pal) shown.insert(matrixOf(s)); for (auto& d : dense) if (pal.size() < 30 && !shown.count(d.first)) { pal.push_back(d.first); shown.insert(d.first); }
+                { size_t i = sizes.size(), n = pal.size(); int a = pal[i % n], b = pal[(i * 7 + i / n + 1) % n]; pal.push_back(a); pal.push_back(b); }      // repeats let the graphics part recognise this list with certainty
                 u32 listO = (u32)mlist.size(); if (wide) { mlist.resize(listO + 2 + 2 * pal.size()); View w{mlist, g.be}; w.w16(listO, (u16)pal.size()); for (size_t i = 0; i < pal.size(); i++) w.w16(listO + 2 + 2 * i, (u16)matrixOf(pal[i])); } else { mlist.push_back((u8)pal.size()); for (int p : pal) mlist.push_back((u8)matrixOf(p)); }
                 u32 base = vcount[ref->vb]; auto& o = vout[ref->vb]; size_t at = o.size(); o.resize(at + vs.size() * st); View w{o, g.vbe}; vcount[ref->vb] += (u32)vs.size();
                 for (u32 v : vs) { auto& mv = P.mesh.verts[v]; auto& q = A.verts[mv.src]; memcpy(&o[at], proto.data(), st);
@@ -258,7 +265,7 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, const
                 for (auto& h : holders) { om.node = h.second.second.first; om.obj = h.second.second.second; out.push_back(om); }
             }
         }
-        rig.bones = (u32)dense.size(); logf("  %zu parts, %zu swinging joints", rig.batches.size(), rig.joints.size());
+        logf("  %zu parts, %zu swinging joints", rig.batches.size(), rig.joints.size());
     }
 
     // Write everything back. Meshes must be grouped by material.

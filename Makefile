@@ -5,7 +5,7 @@ B = build
 CORE = par vrm atlas convert physics
 MH = hook buffer trampoline hde/hde64
 FLAGS = -std=c++20 -O2 -D_WIN32_WINNT=0x0602 -Wall -Wno-misleading-indentation -Wno-unused-function -Wno-cast-function-type
-OBJ = $(CORE:%=$(B)/w_%.o) $(B)/w_dllmain.o $(B)/w_render.o $(MH:%=$(B)/mh/%.o)
+OBJ = $(CORE:%=$(B)/w_%.o) $(B)/w_dllmain.o $(B)/w_render.o $(B)/w_render12.o $(MH:%=$(B)/mh/%.o)
 $(B)/dinput8.dll: $(OBJ) src/dinput8.def
 	$(CXX) -shared -static -s -o $@ $^ -ld3d11
 $(B)/w_%.o: src/%.cpp $(wildcard src/*.h)
@@ -18,5 +18,7 @@ $(B)/sim_test: tests/sim_test.cpp src/physics.cpp $(wildcard src/*.h)
 	@mkdir -p $(B); g++ -std=c++20 -O2 -g -fsanitize=address,undefined -o $@ tests/sim_test.cpp src/physics.cpp
 $(B)/d3dgame.exe: tests/d3dgame.cpp $(B)/dinput8.dll
 	$(CXX) $(FLAGS) -static -o $@ tests/d3dgame.cpp $(B)/w_par.o $(B)/w_vrm.o $(B)/w_atlas.o $(B)/w_physics.o $(B)/dinput8.dll -ld3d11 -ld3dcompiler_47 -lgdi32
+$(B)/d3d12game.exe: tests/d3d12game.cpp $(B)/dinput8.dll
+	$(CXX) $(FLAGS) -static -o $@ tests/d3d12game.cpp $(B)/w_par.o $(B)/w_vrm.o $(B)/w_atlas.o $(B)/w_physics.o $(B)/dinput8.dll -ld3d12 -ld3dcompiler_47 -lgdi32
 clean:
 	rm -rf $(B)

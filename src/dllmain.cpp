@@ -16,7 +16,7 @@
 #include "convert.h"
 #include "render.h"
 namespace fs = std::filesystem;
-static const char* VERSION = "1.2";
+static const char* VERSION = "1.3";
 static HMODULE self; static fs::path base; static std::mutex logMx, buildMx; static std::once_flag initOnce; static thread_local int busy = 0;
 struct Busy { Busy() { busy++; } ~Busy() { busy--; } };
 
@@ -56,8 +56,8 @@ static void setup() {
     logf("VRoid Avatar mod %s, game: %s", VERSION, utf8(exe.filename().wstring()).c_str());
     try {
         std::ifstream ini(base / "settings.ini"); std::string line; while (std::getline(ini, line)) { auto e = line.find('='); if (e == std::string::npos || line[0] == ';') continue; std::string k = lower(line.substr(0, e)); k.erase(k.find_last_not_of(" \t") + 1); double v = atof(line.c_str() + e + 1);
-            if (k == "texturesize" && (v == 1024 || v == 2048 || v == 4096)) opt.texSize = (int)v; if (k == "heightadjust" && v >= .5 && v <= 1.5) opt.heightAdjust = (float)v; if (k == "ownproportions") ownProportions = v != 0; if (k == "physics") physics = v != 0; if (k == "physicsstrength" && v >= .1 && v <= 5) phys.strength = (float)v; if (k == "physicsmovement" && v >= 0 && v <= 1) phys.movement = (float)v; }
-        if (physics) setRenderOptions(phys); else { removeRenderHooks(); logf("physics: switched off in settings.ini"); }
+            if (k == "maxtexturesize" && (v == 1024 || v == 2048 || v == 4096 || v == 8192)) opt.texSize = (int)v; if (k == "heightadjust" && v >= .5 && v <= 1.5) opt.heightAdjust = (float)v; if (k == "ownproportions") ownProportions = v != 0; if (k == "physics") physics = v != 0; if (k == "physicsstrength" && v >= .1 && v <= 5) phys.strength = (float)v; if (k == "physicsmovement" && v >= 0 && v <= 1) phys.movement = (float)v; }
+        phys.swing = physics; phys.proportions = ownProportions; if (!physics) logf("physics: switched off in settings.ini"); if (physics || ownProportions) setRenderOptions(phys); else removeRenderHooks();
         fs::file_time_type newest{}; for (auto& f : fs::directory_iterator(base)) if (f.is_regular_file() && lower(utf8(f.path().extension().wstring())) == ".vrm" && (avatarFile.empty() || f.last_write_time() > newest)) { avatarFile = f.path(); newest = f.last_write_time(); }
         if (avatarFile.empty()) { notice = L"No avatar found yet.\n\nExport your character from VRoid Studio as a .vrm file and put it in this folder:\n\n" + base.wstring() + L"\n\nThen start the game again. For now, the game will run normally."; logf("no .vrm file found"); return; }
         logf("avatar file: %s", utf8(avatarFile.filename().wstring()).c_str());
@@ -125,7 +125,7 @@ static std::wstring redirect(const wchar_t* name, bool logical) {
             Bytes rigs; for (int i : convertCharacter(ps, prepared(), rigs)) writeFile(out / lower(utf8(names[i].wstring())), ps[i]->write());
             writeFile(out / "done", rigs); logf("done in %lu ms", GetTickCount() - t);
         }
-        if (physics) try { Bytes rigs = readFile(out / "done"); if (!rigs.empty()) addRigs(rigs); } catch (std::exception& e) { logf("physics: %s", e.what()); }
+        if (physics || ownProportions) try { Bytes rigs = readFile(out / "done"); if (!rigs.empty()) addRigs(rigs); } catch (std::exception& e) { logf("physics: %s", e.what()); }
         out /= leaf; return fs::exists(out) ? out.wstring() : L"";
     } catch (std::exception& e) { failed.insert(id); logf("ERROR: %s (original file will be used): %s", utf8(dir.filename().wstring()).c_str(), e.what()); return L""; }
 }
