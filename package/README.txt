@@ -5,7 +5,7 @@ keeps its own proportions, and is scaled to the player character's height.
 
 INSTALL
 1. In Steam: right-click Yakuza Kiwami > Manage > Browse local files.
-2. Find the folder that contains YakuzaKiwami.exe (usually "media").
+2. Find the folder that contains YakuzaKiwami.exe (YakuzaKiwami_R.exe in the 2025 release; often "media").
 3. Copy dinput8.dll and the VRoidAvatar folder there.
 4. In VRoid Studio, export your character as .vrm. Put that file in the
    VRoidAvatar folder.
@@ -24,6 +24,10 @@ SHIN RYU MOD MANAGER USERS
 If the game folder already has a dinput8.dll, do not replace it. Copy the
 "mods" folder from "Only if you use Shin Ryu Mod Manager" instead, plus the
 VRoidAvatar folder, and enable "VRoid Avatar" in the manager.
+
+IF THE AVATAR DOES NOT APPEAR
+Close the game and send log.txt from the VRoidAvatar folder to the mod author.
+It lists how the game asked for its character files.
 
 STEAM DECK / LINUX
 Set this as the game's launch option:  WINEDLLOVERRIDES="dinput8=n,b" %command%

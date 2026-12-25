@@ -88,3 +88,24 @@ Bytes Par::write() const {
     }
     return o;
 }
+
+ParIndex::ParIndex(std::istream& in) {
+    in.seekg(0, std::ios::end); u64 total = (u64)in.tellg();
+    auto get = [&](u64 at, u64 n) { if (at > total || n > total - at) fail("PAR: index outside archive"); Bytes b((size_t)n); in.seekg((std::streamoff)at); if (n) in.read((char*)b.data(), (std::streamsize)n); if (!in) fail("PAR: cannot read index"); return b; };
+    Bytes h = get(0, 32); if (memcmp(h.data(), "PARC", 4)) fail("not a plain PAR archive"); bool be = h[5] != 0; View v{h, be}; u32 nd = v.r32(16), od = v.r32(20), nf = v.r32(24), of = v.r32(28); if (nd > 1000000 || nf > 4000000) fail("PAR: bad counts");
+    Bytes nb = get(32, 64ull * ((u64)nd + nf)), db = get(od, 32ull * nd), fb = get(of, 32ull * nf); View dv{db, be}, fv{fb, be}; auto name = [&](size_t i) { auto s = (const char*)&nb[i * 64]; return std::string(s, strnlen(s, 64)); };
+    for (u32 i = 0; i < nd; i++) { ParDir d; d.name = name(i); for (int k = 0; k < 8; k++) d.f[k] = dv.r32(32 * i + 4 * k); dirs.push_back(d); }
+    for (u32 i = 0; i < nf; i++) { size_t o = 32 * i; ParFile f; f.name = name((size_t)nd + i); f.compressed = fv.r32(o) & 0x80000000u; f.size = fv.r32(o + 4); f.stored = fv.r32(o + 8); f.offset = ((u64)(fv.r32(o + 20) & 0xFFFFFF) << 32) | fv.r32(o + 12); f.attr = fv.r32(o + 16); memcpy(f.stamp, &fb[o + 24], 8); files.push_back(std::move(f)); }
+    paths.resize(nd); std::vector<char> seen(nd); std::vector<u32> todo; if (nd) { todo.push_back(0); seen[0] = 1; }
+    while (!todo.empty()) { u32 d = todo.back(); todo.pop_back(); for (u64 c = dirs[d].f[1], e = c + dirs[d].f[0]; c < e && c < nd; c++) if (!seen[c]) { seen[c] = 1; paths[c] = (paths[d].empty() ? "" : paths[d] + "/") + lower(dirs[c].name); todo.push_back((u32)c); } }
+}
+int ParIndex::folder(const std::string& p) const {
+    auto tail = [](const std::string& a, const std::string& b) { return a == b || (a.size() > b.size() && !b.empty() && a[a.size() - b.size() - 1] == '/' && !a.compare(a.size() - b.size(), b.size(), b)); };
+    for (size_t i = 0; i < paths.size(); i++) if (paths[i] == p) return (int)i;
+    for (size_t i = 0; i < paths.size(); i++) if (!paths[i].empty() && (tail(p, paths[i]) || tail(paths[i], p))) return (int)i;
+    return -1;
+}
+Bytes ParIndex::read(std::istream& in, size_t i) const {
+    auto& f = files.at(i); if (f.stored > (1u << 30)) fail("PAR: file too large"); in.clear(); in.seekg(0, std::ios::end); u64 total = (u64)in.tellg(); if (f.offset > total || f.stored > total - f.offset) fail("PAR: file outside archive");
+    Bytes b(f.stored); in.seekg((std::streamoff)f.offset); if (f.stored) in.read((char*)b.data(), f.stored); if (!in) fail("PAR: cannot read file"); return f.compressed ? sllz(b.data(), b.size()) : b;
+}
