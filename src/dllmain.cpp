@@ -15,8 +15,9 @@
 #include "../third_party/minhook/include/MinHook.h"
 #include "convert.h"
 #include "render.h"
+void saveDiagnostic(const Bytes& b);
 namespace fs = std::filesystem;
-static const char* VERSION = "1.3";
+static const char* VERSION = "1.4";
 static HMODULE self; static fs::path base; static std::mutex logMx, buildMx; static std::once_flag initOnce; static thread_local int busy = 0;
 struct Busy { Busy() { busy++; } ~Busy() { busy--; } };
 
@@ -25,6 +26,7 @@ static Bytes readFile(const fs::path& p) { std::ifstream f(p, std::ios::binary);
 static void writeFile(const fs::path& p, const Bytes& b) { fs::create_directories(p.parent_path()); fs::path t = p; t += L".tmp"; { std::ofstream f(t, std::ios::binary); f.write((const char*)b.data(), b.size()); if (!f) fail("cannot write to the VRoidAvatar\\cache folder (disk full or read-only?)"); } fs::rename(t, p); }
 static std::string utf8(const std::wstring& w) { int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), 0, 0, 0, 0); std::string s(n, 0); WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, 0, 0); return s; }
 static std::string hex(u64 v) { char b[20]; snprintf(b, sizeof b, "%016llx", (unsigned long long)v); return b; }
+void saveDiagnostic(const Bytes& b) { Busy g; try { writeFile(base / "diagnostic.bin", b); } catch (...) {} }
 static u64 stampOf(const fs::path& p, u64 h) { auto n = p.wstring(); for (auto& c : n) { if (c == '/') c = '\\'; else if (c >= 'A' && c <= 'Z') c += 32; } u64 a[2] = {(u64)fs::file_size(p), (u64)fs::last_write_time(p).time_since_epoch().count()}; return fnv(a, 16, fnv(n.data(), n.size() * 2, h)); }
 
 static bool ready = false, ownProportions = true; static std::unique_ptr<Prepared> P; static fs::path avatarFile, cacheDir; static std::wstring notice; static Options opt; static PhysicsOptions phys; static bool physics = true; static float measured = 0;
@@ -52,7 +54,7 @@ static std::vector<Item> folderItems(const fs::path& dir) {
 static void setup() {
     Busy g; wchar_t buf[MAX_PATH * 4]; GetModuleFileNameW(nullptr, buf, MAX_PATH * 4); fs::path exe = buf; GetModuleFileNameW(self, buf, MAX_PATH * 4); fs::path dll = buf;
     std::error_code ec; base = exe.parent_path() / L"VRoidAvatar"; if (!fs::is_directory(base, ec) && fs::is_directory(dll.parent_path() / L"VRoidAvatar", ec)) base = dll.parent_path() / L"VRoidAvatar";
-    fs::create_directories(base, ec); fs::remove(base / "log.txt", ec);
+    fs::create_directories(base, ec); fs::remove(base / "log.txt", ec); fs::remove(base / "diagnostic.bin", ec);
     logf("VRoid Avatar mod %s, game: %s", VERSION, utf8(exe.filename().wstring()).c_str());
     try {
         std::ifstream ini(base / "settings.ini"); std::string line; while (std::getline(ini, line)) { auto e = line.find('='); if (e == std::string::npos || line[0] == ';') continue; std::string k = lower(line.substr(0, e)); k.erase(k.find_last_not_of(" \t") + 1); double v = atof(line.c_str() + e + 1);

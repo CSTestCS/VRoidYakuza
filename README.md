@@ -2,7 +2,7 @@
 
 Play as your own VRoid (`.vrm`) character. **Download: [`dist/VRoidAvatar-YakuzaKiwami.zip`](dist/VRoidAvatar-YakuzaKiwami.zip)** and follow the README inside: copy two items next to `YakuzaKiwami.exe`, drop in your `.vrm`, play.
 
-**Status:** version 1.2 replaces the player in the 2025 release (`YakuzaKiwami_R.exe`). Version 1.3 adds Direct3D 12 support for physics and proportions and sharper cut-outs; it is tested against synthetic files and test renderers, not yet in the game.
+**Status:** the player is replaced in the 2025 release (`YakuzaKiwami_R.exe`), which draws with Direct3D 12. Version 1.3 did not find the game's bone matrices there, so physics and proportions had no effect. Version 1.4 tracks bindings more completely, can search upload memory for them, and writes `diagnostic.bin` if both fail; it is tested with test renderers only, not yet in the game.
 
 ## How it works
 `dinput8.dll` is loaded by the game. When the game opens the player character's `mesh.par`, the DLL builds a converted copy from the player's own installation and the avatar, caches it, and hands that to the game. Nothing on disk is modified and no game content is distributed.
@@ -11,7 +11,7 @@ Play as your own VRoid (`.vrm`) character. **Download: [`dist/VRoidAvatar-Yakuza
 - **Animations:** joints keep the game's bone names and rotations, so motions apply as authored.
 - **Proportions:** an extra skeleton with the avatar's bone lengths is added to a cached `bone.par`, and the player's skeleton name is switched to it in memory. Other characters keep the original. If the game still animates the player with the original skeleton, the joints are moved to the avatar's bone lengths while drawing (`Sim::solve`).
 - **Height:** measured from the player model in the installation, matched to the avatar without counting hair.
-- **Textures:** solid and see-through surfaces get an atlas each (`src/atlas.cpp`), at full resolution where `MaxTextureSize` allows. Cut-outs become one-pixel edges along the material's cutoff.
+- **Textures:** solid and see-through surfaces get an atlas each (`src/atlas.cpp`), at full resolution where `MaxTextureSize` allows. Cut-outs are cut into the mesh along the outline in the texture, so nothing invisible is left to draw; only truly translucent areas use the see-through material.
 - **Graphics hooks:** `src/render.cpp` (Direct3D 11) and `src/render12.cpp` (Direct3D 12).
 - **Hair and cloth:** the VRM's spring bones and colliders are simulated in the DLL (`src/physics.cpp`). Each swinging joint has its own slot in a part's bone list, naming the body bone it hangs from. While the game draws those parts through Direct3D 11, `src/render.cpp` finds the bone matrices in the shader constants and applies the simulated motion to a private copy. If they are not found, hair stays rigid and `log.txt` says so.
 - **Materials:** textures are packed into one atlas and use the player model's existing shaders.

@@ -7,18 +7,18 @@ static u32 num(const Bytes& b, size_t& at) { u32 n; get(b, at, n); if (n > 10000
 static void putInts(Bytes& o, const std::vector<int>& v) { put(o, (u32)v.size()); for (int i : v) put(o, i); }
 static std::vector<int> ints(const Bytes& b, size_t& at) { std::vector<int> v(num(b, at)); for (int& i : v) get(b, at, i); return v; }
 void Rig::save(Bytes& o) const {
-    put(o, (u32)bones.size()); for (auto& b : bones) put(o, b); put(o, root); put(o, rootPos);
+    put(o, (u32)bones.size()); for (auto& b : bones) put(o, b); put(o, marks); put(o, root); put(o, rootPos);
     put(o, (u32)colliders.size()); for (auto& c : colliders) put(o, c);
     put(o, (u32)joints.size()); for (auto& j : joints) { put(o, j.head); put(o, j.tail); put(o, j.parent); put(o, j.bone); put(o, j.stiffness); put(o, j.drag); put(o, j.radius); put(o, j.gravity); putInts(o, j.colliders); }
     put(o, (u32)batches.size()); for (auto& b : batches) { put(o, b.count); putInts(o, b.slot); }
 }
 Rig Rig::load(const Bytes& b, size_t& at) {
-    Rig r; auto bad = [] { fail("damaged physics data"); }; r.bones.resize(num(b, at)); for (size_t i = 0; i < r.bones.size(); i++) { get(b, at, r.bones[i]); if (r.bones[i].parent >= (int)i || r.bones[i].parent < -1) bad(); } get(b, at, r.root); get(b, at, r.rootPos); auto bone = [&](int i) { if (i < 0 || (size_t)i >= r.bones.size()) bad(); }; bone(r.root);
+    Rig r; auto bad = [] { fail("damaged physics data"); }; r.bones.resize(num(b, at)); for (size_t i = 0; i < r.bones.size(); i++) { get(b, at, r.bones[i]); if (r.bones[i].parent >= (int)i || r.bones[i].parent < -1) bad(); } get(b, at, r.marks); get(b, at, r.root); get(b, at, r.rootPos); auto bone = [&](int i) { if (i < 0 || (size_t)i >= r.bones.size()) bad(); }; bone(r.root);
     r.colliders.resize(num(b, at)); for (auto& c : r.colliders) { get(b, at, c); bone(c.bone); }
     r.joints.resize(num(b, at)); for (size_t i = 0; i < r.joints.size(); i++) { auto& j = r.joints[i]; get(b, at, j.head); get(b, at, j.tail); get(b, at, j.parent); get(b, at, j.bone); get(b, at, j.stiffness); get(b, at, j.drag); get(b, at, j.radius); get(b, at, j.gravity); j.colliders = ints(b, at);
         bone(j.bone); if (j.parent >= (int)i || j.parent < -1) bad(); for (int c : j.colliders) if (c < 0 || (size_t)c >= r.colliders.size()) bad(); }
     r.batches.resize(num(b, at)); for (auto& q : r.batches) { get(b, at, q.count); q.slot = ints(b, at); if (q.slot.empty() || q.slot.size() > 32) bad(); for (int s : q.slot) { if (s >= JOINT) { if ((size_t)(s - JOINT) >= r.joints.size()) bad(); } else bone(s); }
-        auto body = [&](int s) { return s >= JOINT ? r.joints[s - JOINT].bone : s; }; for (size_t i = 0; i < q.slot.size(); i++) { size_t k = 0; while (body(q.slot[k]) != body(q.slot[i])) k++; q.same.push_back((int)k); } }
+        auto body = [&](int s) { return s >= JOINT ? r.joints[s - JOINT].bone : s; }; for (size_t i = 0; i < q.slot.size(); i++) { size_t k = 0; while (body(q.slot[k]) != body(q.slot[i])) k++; q.same.push_back((int)k); } for (int m = 0; m < 6; m++) for (size_t i = q.slot.size(); i-- > 0;) if (q.slot[i] == r.marks[m]) q.mark[m] = (int)i; }
     return r;
 }
 
@@ -43,7 +43,9 @@ bool isPalette(const float* f, size_t n, const RigBatch& b, const Palette& p) {
     // Slots that name the same body bone must hold the very same matrix: this is what makes the match certain.
     for (size_t i = 1; i < k; i++) { const float* m = f + s * i; if (!rigid(m, l) || (b.same[i] != (int)i && memcmp(m, f + s * b.same[i], s * 4))) return false; }
     // Different bones that all hold one matrix: a model that is not animated yet. Nothing to correct, and any other list would look alike.
-    bool distinct = false, differ = false; for (size_t i = 1; i < k; i++) { distinct |= b.same[i] == (int)i; differ |= memcmp(f + s * i, f, s * 4) != 0; } return differ || !distinct;
+    bool distinct = false, differ = false; for (size_t i = 1; i < k; i++) { distinct |= b.same[i] == (int)i; differ |= memcmp(f + s * i, f, s * 4) != 0; } if (distinct && !differ) return false;
+    // The two repeats at the end name the part: they must match their own marker and no other.
+    for (size_t i = k - 2; k > 8 && i < k; i++) for (int m : b.mark) if (m >= 0 && b.same[m] != b.same[i] && !memcmp(f + s * m, f + s * i, s * 4)) return false; return true;
 }
 bool findPalette(const float* f, size_t n, const RigBatch& b, size_t from, Palette& out) {
     for (size_t at = from; at + 12 * b.slot.size() <= n; at += 4) { if (!(std::fabs(f[at]) < 4)) continue; for (int l = 0; l < 3; l++) if (isPalette(f, n, b, {at, l})) { out = {at, l}; return true; } }

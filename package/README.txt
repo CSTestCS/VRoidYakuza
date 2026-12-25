@@ -25,8 +25,9 @@ If the game folder already has a dinput8.dll, do not replace it. Copy the
 "mods" folder from "Only if you use Shin Ryu Mod Manager" instead, plus the
 VRoidAvatar folder, and enable "VRoid Avatar" in the manager.
 
-IF THE AVATAR DOES NOT APPEAR
-Close the game and send log.txt from the VRoidAvatar folder to the mod author.
+IF THE AVATAR DOES NOT APPEAR, OR HAIR AND CLOTHES DO NOT MOVE
+Close the game and send log.txt from the VRoidAvatar folder to the mod author,
+together with diagnostic.bin if that file is there.
 It lists how the game asked for its character files.
 
 STEAM DECK / LINUX

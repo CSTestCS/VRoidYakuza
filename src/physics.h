@@ -11,9 +11,9 @@ struct RigBone { V3 avatar, original; int parent; u32 loose; u32 kind; };   // l
 struct RigCollider { int bone; V3 a, b; float radius; u32 inside; };
 struct RigJoint { V3 head, tail; int parent, bone; float stiffness, drag, radius; V3 gravity; std::vector<int> colliders; };   // parent: joint or -1; bone: index into Rig::bones
 constexpr int JOINT = 0x10000;                             // slots >= JOINT are simulated joints
-struct RigBatch { u32 count[3]; std::vector<int> slot; std::vector<int> same; };  // index counts for list, strip and restart-strip drawing; same: first slot with an identical matrix (filled by load)
+struct RigBatch { u32 count[3]; std::vector<int> slot; std::vector<int> same; int mark[6] = {-1, -1, -1, -1, -1, -1}; };  // index counts for list, strip and restart-strip drawing; same: first slot with an identical matrix (filled by load)
 struct Rig {
-    std::vector<RigBone> bones; int root = 0; V3 rootPos; std::vector<RigJoint> joints; std::vector<RigCollider> colliders; std::vector<RigBatch> batches;
+    std::vector<RigBone> bones; int marks[6] = {}; int root = 0; V3 rootPos; std::vector<RigJoint> joints; std::vector<RigCollider> colliders; std::vector<RigBatch> batches;
     void save(Bytes& out) const;
     static Rig load(const Bytes& in, size_t& at);
 };
