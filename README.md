@@ -2,7 +2,7 @@
 
 Play as your own VRoid (`.vrm`) character. **Download: [`dist/VRoidAvatar-YakuzaKiwami.zip`](dist/VRoidAvatar-YakuzaKiwami.zip)** and follow the README inside: copy two items next to `YakuzaKiwami.exe`, drop in your `.vrm`, play.
 
-**Status:** works in the 2025 release (`YakuzaKiwami_R.exe`, Direct3D 12). There the bone matrices are found by searching upload memory. Version 1.5 solves every captured pose separately, takes only bone rotations from the game (all joint positions follow from the avatar's own bone lengths), marks corrected matrix lists in the data itself so none is corrected twice, gives each converted model its own part sizes, and adds a removable top for shirtless outfits (`src/garments.cpp`, `VRoidAvatar/Clothing`). 1.5 itself is tested with test renderers only; `d3d12game.exe 0 busy2 orig` with `build/search.dll` imitates the game's buffer use and checks every frame.
+**Status:** works in the 2025 release (`YakuzaKiwami_R.exe`, Direct3D 12). Version 1.6 follows descriptors by address, so the bone matrices of each draw call are read directly; searching upload memory remains as a time-limited fallback. Only bone rotations are taken from the game, all joint positions follow from the avatar's own bone lengths. Corrected matrix lists are marked in the data itself. 1.6 is tested with test renderers only: `d3d12game.exe 0 busyt orig` imitates the game's descriptor and buffer use and checks every frame, `build/search.dll` forces the fallback.
 
 ## How it works
 `dinput8.dll` is loaded by the game. When the game opens the player character's `mesh.par`, the DLL builds a converted copy from the player's own installation and the avatar, caches it, and hands that to the game. Nothing on disk is modified and no game content is distributed.

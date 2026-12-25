@@ -65,11 +65,13 @@ bool Sim::complete() const { if (!seen[rig.root]) return false; for (size_t i = 
 void Sim::settle() {
     size_t n = rig.bones.size(); for (size_t i = 0; i < n; i++) if (seen[i]) good[i] = pose[i]; for (auto& f : fix) f = {};
     if (!opt.proportions || !seen[rig.root]) return;
-    int far = 0, rest = 0, all = 0; for (size_t i = 0; i < n; i++) { auto& b = rig.bones[i]; if ((b.kind != 1 && b.kind != 2) || b.parent < 0 || !seen[i] || !seen[b.parent]) continue; all++; far += len(pose[i] * b.avatar - pose[b.parent] * b.avatar) > .004f; rest += len(pose[i] * b.original - pose[b.parent] * b.original) > .004f; }
+    // Bones this pose has no matrix for yet: as in the last complete pose, carried along by the hips.
+    if (complete()) whole = pose; else if (!whole.empty()) { M3 q = whole[rig.root].m.inverse(); Xf by{pose[rig.root].m * q, {}}; by.t = pose[rig.root].t - by.m * whole[rig.root].t; for (size_t i = 0; i < n; i++) if (!seen[i]) pose[i] = by * whole[i]; }
+    const bool guess = !whole.empty(); int far = 0, rest = 0, all = 0; for (size_t i = 0; i < n; i++) { auto& b = rig.bones[i]; if ((b.kind != 1 && b.kind != 2) || b.parent < 0 || !seen[i] || !seen[b.parent]) continue; all++; far += len(pose[i] * b.avatar - pose[b.parent] * b.avatar) > .004f; rest += len(pose[i] * b.original - pose[b.parent] * b.original) > .004f; }
     if (all >= 4) { float v = far * 2 > all ? 1.f : 0.f; foreign = votes++ ? foreign + (v - foreign) * .3f : v; if (foreign > .5f && v > 0) ownRest = rest * 4 < all; } if (votes) skeleton = foreign > .5f ? 1 + ownRest : 0;
     auto old = [&](const RigBone& b) { return skeleton ? b.original : b.avatar; };                     // the skeleton the game moves
     std::vector<V3> J(n); float low = 1e9f, want = 1e9f, size = len(pose[rig.root].m.c[1]); V3 arm[2][2]; int arms = 0; scales[0] = 1e9f; scales[1] = 0;
-    for (size_t i = 0; i < n; i++) { auto& b = rig.bones[i]; int p = b.parent; if (!seen[i]) { if (p >= 0) good[i] = good[p]; continue; }
+    for (size_t i = 0; i < n; i++) { auto& b = rig.bones[i]; int p = b.parent; if (!seen[i] && !guess) { if (p >= 0) good[i] = good[p]; continue; }
         const Xf& S = pose[i]; V3 K = S * (skeleton == 2 ? b.original : b.avatar);                     // where the game put the joint
         J[i] = p < 0 ? K + S.m * (b.avatar - old(b)) : good[p] * b.avatar;
         for (int k = 0; k < 3; k++) { float l = len(S.m.c[k]); scales[0] = std::min(scales[0], l); scales[1] = std::max(scales[1], l); good[i].m.c[k] = norm(S.m.c[k]) * size; }

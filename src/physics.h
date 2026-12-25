@@ -31,7 +31,7 @@ struct PhysicsOptions { float movement = .3f, strength = 1; bool swing = true, p
 class Sim {
     struct State { V3 cur, prev, head; bool live = false, done = false; Xf skin; };
     struct Pose { u64 key; std::vector<Xf> pose; std::vector<char> seen; }; std::vector<Pose> others; u64 current = 0;
-    std::vector<State> st; std::vector<Xf> pose, good; std::vector<char> seen; bool rootSeen = false, rootDone = false, haveTurn = false, relative = false; Xf rootPrev, turn; V3 drift, shift; float last = 0, foreign = 0; double idle = 0; int votes = 0; bool ownRest = false; V3 armAt;
+    std::vector<State> st; std::vector<Xf> pose, good; std::vector<char> seen; bool rootSeen = false, rootDone = false, haveTurn = false, relative = false; Xf rootPrev, turn; V3 drift, shift; float last = 0, foreign = 0; double idle = 0; int votes = 0; bool ownRest = false; std::vector<Xf> whole; V3 armAt;
 public:
     Rig rig; PhysicsOptions opt; std::vector<Xf> local, fix; bool any = false; u64 steps = 0; int skeleton = -1;   // skeleton in use: 0 the avatar's, 1 the original one, 2 the original one with its own rest pose
     u64 stepKey = 0; float shoulders[3] = {}, scales[2] = {};      // for the log: shoulder width as the game placed it, as corrected, as in the avatar; smallest and largest bone scale
