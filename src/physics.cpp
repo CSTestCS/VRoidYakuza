@@ -66,7 +66,7 @@ void Sim::settle() {
     size_t n = rig.bones.size(); for (size_t i = 0; i < n; i++) if (seen[i]) good[i] = pose[i]; for (auto& f : fix) f = {};
     if (!opt.proportions || !seen[rig.root]) return;
     // Bones this pose has no matrix for yet: as in the last complete pose, carried along by the hips.
-    if (complete()) whole = pose; else if (!whole.empty()) { M3 q = whole[rig.root].m.inverse(); Xf by{pose[rig.root].m * q, {}}; by.t = pose[rig.root].t - by.m * whole[rig.root].t; for (size_t i = 0; i < n; i++) if (!seen[i]) pose[i] = by * whole[i]; }
+    const bool full = complete(); if (!whole.empty()) { M3 q = whole[rig.root].m.inverse(); Xf by{pose[rig.root].m * q, {}}; by.t = pose[rig.root].t - by.m * whole[rig.root].t; for (size_t i = 0; i < n; i++) if (!seen[i]) pose[i] = by * whole[i]; } if (full) { if (whole.empty()) for (size_t i = 0; i < n; i++) if (!seen[i]) pose[i] = pose[rig.bones[i].parent]; whole = pose; }
     const bool guess = !whole.empty(); int far = 0, rest = 0, all = 0; for (size_t i = 0; i < n; i++) { auto& b = rig.bones[i]; if ((b.kind != 1 && b.kind != 2) || b.parent < 0 || !seen[i] || !seen[b.parent]) continue; all++; far += len(pose[i] * b.avatar - pose[b.parent] * b.avatar) > .004f; rest += len(pose[i] * b.original - pose[b.parent] * b.original) > .004f; }
     if (all >= 4) { float v = far * 2 > all ? 1.f : 0.f; foreign = votes++ ? foreign + (v - foreign) * .3f : v; if (foreign > .5f && v > 0) ownRest = rest * 4 < all; } if (votes) skeleton = foreign > .5f ? 1 + ownRest : 0;
     auto old = [&](const RigBone& b) { return skeleton ? b.original : b.avatar; };                     // the skeleton the game moves
@@ -105,7 +105,7 @@ void Sim::advance(float dt) {
         V3 down = relative ? body.m * j.gravity * (1 / std::max(size, .01f)) : j.gravity;
         V3 next = s.cur + (s.cur - s.prev) * (std::pow(1 - j.drag, k) * ratio) + (axis * (j.stiffness / std::max(.05f, opt.strength)) + down) * (h * k * size);
         auto hold = [&] { V3 d = next - head; next = head + (len(d) > 1e-6f ? norm(d) : axis) * L; }; hold();
-        for (int ci : j.colliders) { auto& c = rig.colliders[ci]; if (!seen[c.bone]) continue; const Xf& B = good[c.bone]; float cs = len(B.m.c[1]); V3 a = B * c.a, ab = B * c.b - a, d = next - a; float q = dot(ab, ab);
+        for (int ci : j.colliders) { auto& c = rig.colliders[ci]; if (!seen[c.bone] && whole.empty()) continue; const Xf& B = good[c.bone]; float cs = len(B.m.c[1]); V3 a = B * c.a, ab = B * c.b - a, d = next - a; float q = dot(ab, ab);
             if (q > 1e-12f) d = d - ab * std::min(1.f, std::max(0.f, dot(ab, d) / q)); float l = len(d); if (l < 1e-6f) continue;
             float gap = c.inside ? c.radius * cs - j.radius * size - l : l - (c.radius * cs + j.radius * size); if (gap < 0) { next = next + d * ((c.inside ? gap : -gap) / l); hold(); } }
         if (!(dot(next, next) < 1e12f)) { next = head + rest; s.cur = next; }

@@ -227,6 +227,10 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, bool 
         std::map<std::string, std::pair<u32, std::pair<u32, u32>>> holders;
         for (auto& m : M) if (m.listN) { std::string n = g.nodes.at(m.node).name, key; if (!n.compare(0, 2, "[l")) key = n.substr(0, n.find(']') + 1); auto& h = holders[key]; if (m.count >= h.first) h = {m.count, {m.node, m.obj}}; }
 
+        // Every list also names all bones between its own ones and the hips, and both legs: with that it can be corrected all by itself.
+        std::vector<int> matrixNo(dense.size()); for (auto& d : dense) matrixNo[d.second] = d.first;
+        auto chain = [&](std::set<int>& s, int m) { for (int i = num(m); i >= 0; i = rig.bones[i].parent) s.insert(matrixNo[i]); };
+        std::set<int> always(marks, marks + 6); for (int k : {0, 2, 3}) chain(always, marks[k]);
         for (int kind = 0; kind < 2; kind++) {
             std::vector<OutTri> tris; for (auto& t : kind ? P.mesh.alpha : P.mesh.opaque) if (!bare || !P.top.count(t.mat)) tris.push_back(t); if (tris.empty()) continue;
             int a = tpl[kind] >= 0 ? tpl[kind] : tpl[0]; const MeshRef* ref = nullptr; for (auto& m : M) if ((int)m.attr == a && (!ref || m.count > ref->count)) ref = &m;
@@ -236,15 +240,17 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, bool 
                 med(l.pos); med(l.normal); med(l.tangent); med(l.unk); med(l.c0); med(l.c1); for (int i = 0; i < l.uvs; i++) med(l.uv[i]); }
             size_t t = 0;
             while (t < tris.size()) {          // batches of at most 32 bones and 65k vertices
-                std::vector<int> pal; std::map<u32, u32> remap; std::vector<u32> vs, idx;
+                std::vector<int> pal; std::set<int> body = always; int swings = 0; std::map<u32, u32> remap; std::vector<u32> vs, idx;
                 for (; t < tris.size(); t++) { std::vector<int> add; int nv2 = 0;
                     for (u32 v : tris[t].v) { if (!remap.count(v)) nv2++; auto& q = A.verts[P.mesh.verts[v].src]; for (int k = 0; k < 4; k++) if (q.w[k] > 0) { int s = bone(q.b[k]); for (int m : {matrixOf(s), s}) if (std::find(pal.begin(), pal.end(), m) == pal.end() && std::find(add.begin(), add.end(), m) == add.end()) add.push_back(m); } }
-                    if (pal.size() + add.size() > 24 || vs.size() + nv2 > 60000) break;
+                    std::set<int> more = body; int sw = swings; for (int m : add) if (m < JOINT) chain(more, m); else sw++;
+                    if (more.size() + sw + 2 > 32 || vs.size() + nv2 > 60000) { if (!idx.empty()) break; more = std::set<int>(marks, marks + 6); for (int m : add) if (m < JOINT) more.insert(m); if (more.size() + sw + 2 > 32) fail("a triangle hangs from too many bones"); } body = std::move(more); swings = sw;
                     pal.insert(pal.end(), add.begin(), add.end());
                     for (int k = 0; k < 3; k++) { u32 v = tris[t].v[reverse ? 2 - k : k]; auto r = remap.emplace(v, (u32)vs.size()); if (r.second) vs.push_back(v); idx.push_back(r.first->second); } }
                 while (idx.size() % STEP != mark || sizes.count((u32)idx.size())) idx.insert(idx.end(), 3, idx.back()); sizes.insert((u32)idx.size());
                 // Unused slots carry the remaining body bones, so that the whole pose can be read while the game draws.
-                for (int s : pal) shown.insert(matrixOf(s)); for (auto& d : dense) if (pal.size() < 24 && !shown.count(d.first)) { pal.push_back(d.first); shown.insert(d.first); }
+                for (int s : pal) shown.insert(matrixOf(s)); for (int m : body) if (!always.count(m) || std::find(marks, marks + 6, m) == marks + 6) if (std::find(pal.begin(), pal.end(), m) == pal.end()) pal.push_back(m);
+                for (auto& d : dense) if (body.size() + swings + 2 < 32 && !shown.count(d.first) && !body.count(d.first)) { auto more = body; chain(more, d.first); if (more.size() + swings + 2 > 32) continue; for (int m : more) if (!body.count(m)) { pal.push_back(m); shown.insert(m); } body = std::move(more); }
                 // Every list names six marker bones and then repeats two of them. Which two depends on the part, so that no list can be taken for another.
                 int at6[6]; for (int k = 0; k < 6; k++) { int m = marks[k]; if (std::find(pal.begin(), pal.end(), m) == pal.end()) pal.push_back(m); at6[k] = m; }
                 { int i = (int)sizes.size() - 1, a = i % 6, b = (a + 1 + i / 6 % 5) % 6; pal.push_back(at6[a]); pal.push_back(at6[b]); }

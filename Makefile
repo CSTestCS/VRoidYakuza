@@ -12,6 +12,9 @@ $(B)/w_render12.o: FLAGS += -msse4.1
 $(B)/search.dll: $(filter-out $(B)/w_render12.o,$(OBJ)) src/render12.cpp src/dinput8.def
 	$(CXX) $(FLAGS) -msse4.1 -DSEARCH_ONLY -c src/render12.cpp -o $(B)/search12.o
 	$(CXX) -shared -static -s -o $@ $(filter-out $(B)/w_render12.o,$(OBJ)) $(B)/search12.o src/dinput8.def -ld3d11
+$(B)/nolayout.dll: $(filter-out $(B)/w_render12.o,$(OBJ)) src/render12.cpp src/dinput8.def
+	$(CXX) $(FLAGS) -msse4.1 -DNO_LAYOUT -c src/render12.cpp -o $(B)/nolayout12.o
+	$(CXX) -shared -static -s -o $@ $(filter-out $(B)/w_render12.o,$(OBJ)) $(B)/nolayout12.o src/dinput8.def -ld3d11
 $(B)/w_%.o: src/%.cpp $(wildcard src/*.h)
 	@mkdir -p $(B); $(CXX) $(FLAGS) -c $< -o $@
 $(B)/mh/%.o: third_party/minhook/src/%.c
