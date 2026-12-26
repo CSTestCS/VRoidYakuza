@@ -49,12 +49,19 @@ bool isPalette(const float* f, size_t n, const RigBatch& b, const Palette& p) {
     // The four repeats after the markers name the part: they must match their own marker and no other.
     for (size_t i = 6; k > 9 && i < 10; i++) for (int m : b.mark) if (m >= 0 && b.same[m] != b.same[i] && !memcmp(f + s * m, f + s * i, s * 4)) return false; return true;
 }
+bool isNamed(const float* f, size_t n, const RigBatch& b, int l, int& odd) {
+    size_t k = b.slot.size(), s = matrixStride(l); odd = -1; if (k < 10 || s * k > n) return false; for (size_t i = 0; i < s * k; i++) if (!(std::fabs(f[i]) < 1e6f)) return false;
+    for (size_t i = 1; i < k; i++) if (b.same[i] != (int)i && memcmp(f + s * i, f + s * b.same[i], s * 4)) return false;
+    for (int x : b.mark) if (x < 0) return false; for (int x = 0; x < 6; x++) for (int y = 0; y < 6; y++) if (b.same[b.mark[x]] != b.same[b.mark[y]] && !memcmp(f + s * b.mark[x], f + s * b.mark[y], s * 4)) return false;
+    for (size_t i = 6; i < 10; i++) for (int m : b.mark) if (b.same[m] != b.same[i] && !memcmp(f + s * m, f + s * i, s * 4)) return false;
+    Xf hips = readMatrix(f, l); for (auto& c : hips.m.c) if (!(len(c) > .3f && len(c) < 3)) return false; for (size_t i = 0; i < k && odd < 0; i++) if (!rigid(f + s * i, l)) odd = (int)i; return true;
+}
 bool findPalette(const float* f, size_t n, const RigBatch& b, size_t from, Palette& out) {
     for (size_t at = from; at + 12 * b.slot.size() <= n; at += 4) { if (!(std::fabs(f[at]) < 4)) continue; for (int l = 0; l < 3; l++) if (isPalette(f, n, b, {at, l})) { out = {at, l}; return true; } }
     return false;
 }
 
-Sim::Sim(Rig r) : rig(std::move(r)) { st.resize(rig.joints.size()); local.resize(rig.joints.size()); size_t n = rig.bones.size(); pose.resize(n); good.resize(n); fix.resize(n); seen.resize(n); from.resize(n); fromSeen.resize(n); }
+Sim::Sim(Rig r) : rig(std::move(r)) { st.resize(rig.joints.size()); local.resize(rig.joints.size()); size_t n = rig.bones.size(); pose.resize(n); good.resize(n); fix.resize(n); shape.resize(n); seen.resize(n); from.resize(n); fromSeen.resize(n); }
 void Sim::begin() { if (!current) std::fill(seen.begin(), seen.end(), 0); for (auto& s : st) s.done = false; rootDone = false; any = false; stepKey = 0; }
 void Sim::use(u64 key) {
     any = true; if (key == current) return; if (others.size() > 11) others.erase(others.begin()); others.push_back({current, pose, seen}); current = key;
@@ -65,7 +72,7 @@ bool Sim::complete() const { if (!seen[rig.root]) return false; for (size_t i = 
 // Only the turning of each bone is taken from the game. Where the joints are follows from the avatar's own bone lengths alone,
 // so neither the original character's build nor where the hands ought to be has any influence.
 void Sim::settle() {
-    size_t n = rig.bones.size(); for (size_t i = 0; i < n; i++) if (seen[i]) good[i] = pose[i]; for (auto& f : fix) f = {};
+    size_t n = rig.bones.size(); for (size_t i = 0; i < n; i++) if (seen[i]) good[i] = pose[i]; for (auto& f : fix) f = {}; std::fill(shape.begin(), shape.end(), 0);
     if (!opt.proportions || !seen[rig.root]) return;
     // Bones this pose has no matrix for yet: as in the last complete pose, carried along by the hips.
     const bool full = complete(); if (!whole.empty()) { M3 q = whole[rig.root].m.inverse(); Xf by{pose[rig.root].m * q, {}}; by.t = pose[rig.root].t - by.m * whole[rig.root].t; for (size_t i = 0; i < n; i++) if (!seen[i]) pose[i] = by * whole[i]; } if (full) { if (whole.empty()) for (size_t i = 0; i < n; i++) if (!seen[i]) pose[i] = pose[rig.bones[i].parent]; whole = pose; }
@@ -77,11 +84,13 @@ void Sim::settle() {
         const Xf& S = pose[i]; V3 K = S * (skeleton == 2 ? b.original : b.avatar);                     // where the game put the joint
         J[i] = p < 0 ? K + S.m * (b.avatar - old(b)) : good[p] * b.avatar;
         for (int k = 0; k < 3; k++) { float l = len(S.m.c[k]); scales[0] = std::min(scales[0], l); scales[1] = std::max(scales[1], l); good[i].m.c[k] = norm(S.m.c[k]) * size; }
+        { V3 c[3]; float l[3]; for (int k = 0; k < 3; k++) { l[k] = len(S.m.c[k]); c[k] = norm(S.m.c[k]); } bool thin = false, bent = false; for (int k = 0; k < 3; k++) { thin |= !(l[k] > .05f * size); bent |= std::fabs(l[k] - l[(k + 1) % 3]) > .02f * size || std::fabs(dot(c[k], c[(k + 1) % 3])) > .02f; }
+          if (thin || bent) { shape[i] = thin ? 2 : 1; if (thin && p >= 0) good[i].m = good[p].m; else { V3 y = c[1], x = norm(c[0] - y * dot(c[0], y)), z = cross(x, y); if (dot(z, c[2]) < 0) z = z * -1; good[i].m.c[0] = x * size; good[i].m.c[1] = y * size; good[i].m.c[2] = z * size; } } }      // what hangs from it turns with it but is not stretched itself
         good[i].t = J[i] - good[i].m * b.avatar;
         if (b.kind == 2) { low = std::min(low, J[i].y - b.avatar.y * size); want = std::min(want, K.y - old(b).y * size); } if (b.kind == 3 && arms < 2) { arm[arms][0] = K; arm[arms][1] = b.avatar; shoulders[1] = arms ? len(J[i] - armAt) : 0; armAt = J[i]; arms++; } }
     if (arms == 2) { shoulders[0] = len(arm[0][0] - arm[1][0]); shoulders[2] = len(arm[0][1] - arm[1][1]) * size; }
     float up = low < 1e8f ? std::min(.5f, std::max(-.5f, want - low)) : 0;                           // the lower foot keeps its height above the ground
-    for (size_t i = 0; i < n; i++) { good[i].t.y += up; if (seen[i]) { M3 q = pose[i].m.inverse(); fix[i] = {q * good[i].m, q * (good[i].t - pose[i].t)}; } }
+    for (size_t i = 0; i < n; i++) { good[i].t.y += up; if (seen[i] && !shape[i]) { M3 q = pose[i].m.inverse(); fix[i] = {q * good[i].m, q * (good[i].t - pose[i].t)}; } }
 }
 void Sim::advance(float dt) {
     if (!any) { idle += dt; return; }

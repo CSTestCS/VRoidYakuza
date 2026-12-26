@@ -23,6 +23,9 @@ struct Palette { size_t at = 0; int layout = -1; };        // at: float index
 // Finds this part's bone matrices inside shader constants, whatever their storage order. `from` allows repeated search.
 bool findPalette(const float* f, size_t n, const RigBatch& b, size_t from, Palette& out);
 bool isPalette(const float* f, size_t n, const RigBatch& b, const Palette& at);
+// For lists at the place in a buffer where they are known to begin: only the part's own pattern counts, whatever shape the bones are in. The game may
+// stretch or flatten single bones, in cutscenes for instance, and the part still has to be corrected. `odd`: such a slot, or -1.
+bool isNamed(const float* f, size_t n, const RigBatch& b, int layout, int& odd);
 Xf readMatrix(const float* f, int layout); void writeMatrix(float* f, int layout, const Xf& m); size_t matrixStride(int layout);
 
 struct PhysicsOptions { float movement = .3f, strength = 1; bool swing = true, proportions = true; };
@@ -33,7 +36,7 @@ class Sim {
     struct Pose { u64 key; std::vector<Xf> pose; std::vector<char> seen; }; std::vector<Pose> others; u64 current = 0;
     std::vector<State> st; std::vector<Xf> pose, good, from; std::vector<char> fromSeen; std::vector<char> seen; bool rootSeen = false, rootDone = false, haveTurn = false, relative = false; Xf rootPrev, turn; V3 drift, shift; float last = 0, foreign = 0, pace = 0, step = 0; double idle = 0; int votes = 0; bool ownRest = false; std::vector<Xf> whole; V3 armAt;
 public:
-    Rig rig; PhysicsOptions opt; std::vector<Xf> local, fix; bool any = false; u64 steps = 0; int skeleton = -1;   // skeleton in use: 0 the avatar's, 1 the original one, 2 the original one with its own rest pose
+    Rig rig; PhysicsOptions opt; std::vector<Xf> local, fix; std::vector<char> shape; bool any = false; u64 steps = 0; int skeleton = -1;   // skeleton in use: 0 the avatar's, 1 the original one, 2 the original one with its own rest pose
     struct Past { u64 key; std::vector<Xf> local; }; std::vector<Past> past;      // how hair and cloth hung in the latest poses: a pose drawn several times looks the same every time
     const Past* known(u64 key) const { for (auto& p : past) if (p.key == key) return &p; return nullptr; }
     void remember(u64 key) { for (auto& p : past) if (p.key == key) { p.local = local; return; } if (past.size() > 11) past.erase(past.begin()); past.push_back({key, local}); }
@@ -45,5 +48,8 @@ public:
     void capture(int bone, const Xf& m) { if (!seen[bone]) { seen[bone] = 1; pose[bone] = m; any = true; } }   // first pass of each frame counts
     int bodyOf(int slot) const { return slot < JOINT ? slot : rig.joints[slot - JOINT].bone; }      // a swinging joint's slot holds the matrix of the body bone it hangs from
     void advance(float dt);
-    Xf apply(int slot, const Xf& m) const { return slot < JOINT ? m * fix[slot] : m * fix[rig.joints[slot - JOINT].bone] * local[slot - JOINT]; }   // m: the matrix the game wrote for this slot
+    // shape: 0 an ordinary bone; 1 stretched by the game, which it stays, only its place changes; 2 flattened, so that nothing can be told from the matrix itself
+    Xf apply(int slot, const Xf& m) const {
+        int b = bodyOf(slot); if (slot >= JOINT) return (shape[b] ? good[b] : m * fix[b]) * local[slot - JOINT];
+        return shape[b] ? Xf{m.m, good[b] * rig.bones[b].avatar - m.m * rig.bones[b].avatar} : m * fix[b]; }   // m: the matrix the game wrote for this slot
 };
