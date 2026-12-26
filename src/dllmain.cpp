@@ -17,7 +17,7 @@
 #include "render.h"
 void saveDiagnostic(const Bytes& b);
 namespace fs = std::filesystem;
-static const char* VERSION = "2.1";
+static const char* VERSION = "2.2";
 static HMODULE self; static fs::path base; static std::mutex logMx, buildMx; static std::once_flag initOnce; static thread_local int busy = 0;
 struct Busy { Busy() { busy++; } ~Busy() { busy--; } };
 
