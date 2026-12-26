@@ -54,7 +54,7 @@ bool findPalette(const float* f, size_t n, const RigBatch& b, size_t from, Palet
     return false;
 }
 
-Sim::Sim(Rig r) : rig(std::move(r)) { st.resize(rig.joints.size()); local.resize(rig.joints.size()); size_t n = rig.bones.size(); pose.resize(n); good.resize(n); fix.resize(n); seen.resize(n); }
+Sim::Sim(Rig r) : rig(std::move(r)) { st.resize(rig.joints.size()); local.resize(rig.joints.size()); size_t n = rig.bones.size(); pose.resize(n); good.resize(n); fix.resize(n); seen.resize(n); from.resize(n); fromSeen.resize(n); }
 void Sim::begin() { if (!current) std::fill(seen.begin(), seen.end(), 0); for (auto& s : st) s.done = false; rootDone = false; any = false; stepKey = 0; }
 void Sim::use(u64 key) {
     any = true; if (key == current) return; if (others.size() > 11) others.erase(others.begin()); others.push_back({current, pose, seen}); current = key;
@@ -87,19 +87,30 @@ void Sim::advance(float dt) {
     if (!any) { idle += dt; return; }
     settle(); if (!opt.swing) return;
     if (idle > .25) { for (auto& s : st) s.live = false; rootSeen = false; drift = {}; last = 0; } idle = 0; steps++;
-    dt = std::min(std::max(dt, .0005f), .1f); int R = rig.root;
+    // The time measured between two frames wavers far more than the game's own animation does, and passing that on makes hair and
+    // cloth tremble. So the simulation runs at the average pace; only a lasting change of the frame rate changes it.
+    if (!rootDone) { dt = std::min(std::max(dt, .0005f), .1f); pace = pace > 0 ? pace + (std::min(dt, pace * 2) - pace) * .06f : dt; step = pace; } dt = step; int R = rig.root;
     if (!rootDone) { shift = {}; haveTurn = false; relative = opt.movement <= 0; }
     if (seen[R] && !rootDone) { rootDone = true; V3 now = good[R] * rig.rootPos, was = rootPrev * rig.rootPos;
         if (rootSeen) { V3 d = now - was; if (len(d) > 1) { for (auto& s : st) s.live = false; drift = {}; }
             else if (relative) { M3 inv = rootPrev.m.inverse(); turn.m = good[R].m * inv; turn.t = good[R].t - turn.m * rootPrev.t; haveTurn = true; }
             // Steady walking or running mostly carries the hair along; bobbing, starts and stops still move it.
-            else { float a = 1 - std::exp(-dt / .2f); drift = drift + (d * (1 / dt) - drift) * a; shift = drift * (dt * (1 - std::min(1.f, opt.movement))); } }
+            // What is left for it to feel is an even pace, however uneven the steps from picture to picture are.
+            else { float a = 1 - std::exp(-dt / .2f); drift = drift + (d * (1 / dt) - drift) * a; V3 go = drift * dt; float g = dot(go, go);
+                shift = go * ((g > 1e-10f ? std::min(1.6f, std::max(.4f, dot(d, go) / g)) : 1) - std::min(1.f, opt.movement)); } }
         rootPrev = good[R]; rootSeen = true; }
     int n = std::max(1, (int)std::ceil(dt * 60 - .3f)); float h = dt / n, k = h * 60;
     std::vector<int> todo; for (size_t i = 0; i < rig.joints.size(); i++) if (!st[i].done && seen[rig.joints[i].bone]) todo.push_back((int)i);
-    for (int it = 0; it < n; it++) for (int i : todo) {
+    // Between two pictures the body moves evenly too, instead of jumping ahead in the first of several steps.
+    std::vector<char> moves(from.size()); std::vector<Xf> between(from.size());
+    for (int i : todo) { int b = rig.joints[i].bone; moves[b] = fromSeen[b] && st[i].live && len(from[b] * rig.bones[b].avatar - good[b] * rig.bones[b].avatar) < 1; }
+    for (size_t b = 0; b < from.size(); b++) if (moves[b]) { if (haveTurn) { from[b].t = turn * from[b].t; from[b].m = turn.m * from[b].m; } else from[b].t = from[b].t + shift; }
+    for (int it = 0; it < n; it++) { const float part = (it + 1.f) / n; for (size_t b = 0; b < from.size(); b++) { between[b] = good[b]; if (!moves[b] || it + 1 == n) continue; const Xf &A = from[b], &B = good[b]; Xf& C = between[b]; float size = len(B.m.c[1]);
+            V3 x = norm(A.m.c[0] * (1 - part) + B.m.c[0] * part), y = A.m.c[1] * (1 - part) + B.m.c[1] * part; y = norm(y - x * dot(x, y)); V3 z = cross(x, y); if (dot(cross(B.m.c[0], B.m.c[1]), B.m.c[2]) < 0) z = z * -1; C.m.c[0] = x * size; C.m.c[1] = y * size; C.m.c[2] = z * size;
+            V3 at = (A * rig.bones[b].avatar) * (1 - part) + (B * rig.bones[b].avatar) * part; C.t = at - C.m * rig.bones[b].avatar; }
+      for (int i : todo) {
         auto& j = rig.joints[i]; auto& s = st[i];
-        const Xf& body = good[j.bone]; const Xf& P = j.parent >= 0 ? st[j.parent].skin : body; float size = len(body.m.c[1]);
+        const Xf& body = between[j.bone]; const Xf& P = j.parent >= 0 ? st[j.parent].skin : body; float size = len(body.m.c[1]);
         V3 head = P * j.head, rest = P.m * (j.tail - j.head); float L = len(rest); V3 axis = norm(rest);
         if (!s.live || len(head - s.head) > 1) { s.cur = s.prev = head + rest; s.live = true; }
         else if (!it) { if (haveTurn) { s.cur = turn * s.cur; s.prev = turn * s.prev; } else { s.cur = s.cur + shift; s.prev = s.prev + shift; } }
@@ -107,13 +118,14 @@ void Sim::advance(float dt) {
         V3 down = relative ? body.m * j.gravity * (1 / std::max(size, .01f)) : j.gravity;
         V3 next = s.cur + (s.cur - s.prev) * (std::pow(1 - j.drag, k) * ratio) + (axis * (j.stiffness / std::max(.05f, opt.strength)) + down) * (h * k * size);
         auto hold = [&] { V3 d = next - head; next = head + (len(d) > 1e-6f ? norm(d) : axis) * L; }; hold();
-        for (int ci : j.colliders) { auto& c = rig.colliders[ci]; if (!seen[c.bone] && whole.empty()) continue; const Xf& B = good[c.bone]; float cs = len(B.m.c[1]); V3 a = B * c.a, ab = B * c.b - a, d = next - a; float q = dot(ab, ab);
+        for (int ci : j.colliders) { auto& c = rig.colliders[ci]; if (!seen[c.bone] && whole.empty()) continue; const Xf& B = moves[c.bone] ? between[c.bone] : good[c.bone]; float cs = len(B.m.c[1]); V3 a = B * c.a, ab = B * c.b - a, d = next - a; float q = dot(ab, ab);
             if (q > 1e-12f) d = d - ab * std::min(1.f, std::max(0.f, dot(ab, d) / q)); float l = len(d); if (l < 1e-6f) continue;
             float gap = c.inside ? c.radius * cs - j.radius * size - l : l - (c.radius * cs + j.radius * size); if (gap < 0) { next = next + d * ((c.inside ? gap : -gap) / l); hold(); } }
         if (!(dot(next, next) < 1e12f)) { next = head + rest; s.cur = next; }
         s.prev = s.cur; s.cur = next;
         s.skin.m = rotBetween(rest, next - head) * P.m; s.skin.t = head - s.skin.m * j.head;
-    }
+    } }
     if (!todo.empty()) last = h;
     for (int i : todo) { st[i].done = true; const Xf& b = good[rig.joints[i].bone]; M3 inv = b.m.inverse(); local[i] = {inv * st[i].skin.m, inv * (st[i].skin.t - b.t)}; }
+    for (int i : todo) { int b = rig.joints[i].bone; from[b] = good[b]; fromSeen[b] = 1; }
 }

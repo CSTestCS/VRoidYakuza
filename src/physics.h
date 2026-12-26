@@ -31,13 +31,19 @@ struct PhysicsOptions { float movement = .3f, strength = 1; bool swing = true, p
 class Sim {
     struct State { V3 cur, prev, head; bool live = false, done = false; Xf skin; };
     struct Pose { u64 key; std::vector<Xf> pose; std::vector<char> seen; }; std::vector<Pose> others; u64 current = 0;
-    std::vector<State> st; std::vector<Xf> pose, good; std::vector<char> seen; bool rootSeen = false, rootDone = false, haveTurn = false, relative = false; Xf rootPrev, turn; V3 drift, shift; float last = 0, foreign = 0; double idle = 0; int votes = 0; bool ownRest = false; std::vector<Xf> whole; V3 armAt;
+    std::vector<State> st; std::vector<Xf> pose, good, from; std::vector<char> fromSeen; std::vector<char> seen; bool rootSeen = false, rootDone = false, haveTurn = false, relative = false; Xf rootPrev, turn; V3 drift, shift; float last = 0, foreign = 0, pace = 0, step = 0; double idle = 0; int votes = 0; bool ownRest = false; std::vector<Xf> whole; V3 armAt;
 public:
     Rig rig; PhysicsOptions opt; std::vector<Xf> local, fix; bool any = false; u64 steps = 0; int skeleton = -1;   // skeleton in use: 0 the avatar's, 1 the original one, 2 the original one with its own rest pose
+    struct Past { u64 key; std::vector<Xf> local; }; std::vector<Past> past;      // how hair and cloth hung in the latest poses: a pose drawn several times looks the same every time
+    const Past* known(u64 key) const { for (auto& p : past) if (p.key == key) return &p; return nullptr; }
+    void remember(u64 key) { for (auto& p : past) if (p.key == key) { p.local = local; return; } if (past.size() > 11) past.erase(past.begin()); past.push_back({key, local}); }
+    float usual() const { return pace; } void away(double t) { idle = t; }      // usual time from one pose to the next; time without any
+    long long stepAt = 0, seenAt = 0; u32 stepFrame = 0;
     u64 stepKey = 0; float shoulders[3] = {}, scales[2] = {};      // for the log: shoulder width as the game placed it, as corrected, as in the avatar; smallest and largest bone scale
     explicit Sim(Rig r);
     void begin(); void use(u64 key); bool complete() const; void settle();
     void capture(int bone, const Xf& m) { if (!seen[bone]) { seen[bone] = 1; pose[bone] = m; any = true; } }   // first pass of each frame counts
+    int bodyOf(int slot) const { return slot < JOINT ? slot : rig.joints[slot - JOINT].bone; }      // a swinging joint's slot holds the matrix of the body bone it hangs from
     void advance(float dt);
     Xf apply(int slot, const Xf& m) const { return slot < JOINT ? m * fix[slot] : m * fix[rig.joints[slot - JOINT].bone] * local[slot - JOINT]; }   // m: the matrix the game wrote for this slot
 };
