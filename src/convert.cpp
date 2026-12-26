@@ -221,6 +221,7 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, bool 
         for (auto& c : A.colliders) rig.colliders.push_back({num(mtx[c.bone]), F.at(c.bone, c.a), F.at(c.bone, c.b), c.radius * F.scale, c.inside});
         for (auto& j : A.swing) rig.joints.push_back({F.at(j.bone, j.head), F.at(j.bone, j.tail), j.parent >= B_Count ? j.parent - B_Count : -1, num(mtx[j.bone]), j.stiffness * F.scale, j.drag, j.radius * F.scale, F.flip(j.down) * (j.gravity * F.scale), j.colliders});
         // Part sizes double as fingerprints for finding the parts again while the game draws them.
+        const size_t LIST = std::min<size_t>(32, std::max<size_t>(26, P.listMax));
         std::set<u32> sizes; const u32 mark = rig.tag * 3, STEP = TAGS * 3;      // every model has its own remainder, so parts of two outfits are never mixed up
         bool wide = g.h().r32(FLAGS + 20) & 0x80000000u;
         // One holder object per level of detail ("[l0]name", "[l1]name", ...).
@@ -244,16 +245,17 @@ static Bytes rebuildModel(const Bytes& f, const Prepared& P, bool visible, bool 
                 for (; t < tris.size(); t++) { std::vector<int> add; int nv2 = 0;
                     for (u32 v : tris[t].v) { if (!remap.count(v)) nv2++; auto& q = A.verts[P.mesh.verts[v].src]; for (int k = 0; k < 4; k++) if (q.w[k] > 0) { int s = bone(q.b[k]); for (int m : {matrixOf(s), s}) if (std::find(pal.begin(), pal.end(), m) == pal.end() && std::find(add.begin(), add.end(), m) == add.end()) add.push_back(m); } }
                     std::set<int> more = body; int sw = swings; for (int m : add) if (m < JOINT) chain(more, m); else sw++;
-                    if (more.size() + sw + 2 > 32 || vs.size() + nv2 > 60000) { if (!idx.empty()) break; more = std::set<int>(marks, marks + 6); for (int m : add) if (m < JOINT) more.insert(m); if (more.size() + sw + 2 > 32) fail("a triangle hangs from too many bones"); } body = std::move(more); swings = sw;
+                    if (more.size() + sw + 4 > LIST || vs.size() + nv2 > 60000) { if (!idx.empty()) break; more = std::set<int>(marks, marks + 6); for (int m : add) if (m < JOINT) more.insert(m); if (more.size() + sw + 4 > LIST) fail("a triangle hangs from too many bones"); } body = std::move(more); swings = sw;
                     pal.insert(pal.end(), add.begin(), add.end());
                     for (int k = 0; k < 3; k++) { u32 v = tris[t].v[reverse ? 2 - k : k]; auto r = remap.emplace(v, (u32)vs.size()); if (r.second) vs.push_back(v); idx.push_back(r.first->second); } }
                 while (idx.size() % STEP != mark || sizes.count((u32)idx.size())) idx.insert(idx.end(), 3, idx.back()); sizes.insert((u32)idx.size());
                 // Unused slots carry the remaining body bones, so that the whole pose can be read while the game draws.
                 for (int s : pal) shown.insert(matrixOf(s)); for (int m : body) if (!always.count(m) || std::find(marks, marks + 6, m) == marks + 6) if (std::find(pal.begin(), pal.end(), m) == pal.end()) pal.push_back(m);
-                for (auto& d : dense) if (body.size() + swings + 2 < 32 && !shown.count(d.first) && !body.count(d.first)) { auto more = body; chain(more, d.first); if (more.size() + swings + 2 > 32) continue; for (int m : more) if (!body.count(m)) { pal.push_back(m); shown.insert(m); } body = std::move(more); }
-                // Every list names six marker bones and then repeats two of them. Which two depends on the part, so that no list can be taken for another.
-                int at6[6]; for (int k = 0; k < 6; k++) { int m = marks[k]; if (std::find(pal.begin(), pal.end(), m) == pal.end()) pal.push_back(m); at6[k] = m; }
-                { int i = (int)sizes.size() - 1, a = i % 6, b = (a + 1 + i / 6 % 5) % 6; pal.push_back(at6[a]); pal.push_back(at6[b]); }
+                for (auto& d : dense) if (body.size() + swings + 4 < LIST && !shown.count(d.first) && !body.count(d.first)) { auto more = body; chain(more, d.first); if (more.size() + swings + 4 > LIST) continue; for (int m : more) if (!body.count(m)) { pal.push_back(m); shown.insert(m); } body = std::move(more); }
+                // Every list begins with six marker bones and then repeats four of them, never the same one twice in a row. Which ones is
+                // the part's number (750 of them). At the start, because then neither another part nor another offset can look the same.
+                { std::vector<int> all(marks, marks + 6); int i = (int)((rig.tag * 50 + rig.batches.size()) % 750), a = i % 6; all.push_back(marks[a]); i /= 6; for (int k = 0; k < 3; k++, i /= 5) { a = (a + 1 + i % 5) % 6; all.push_back(marks[a]); }
+                    for (int m : pal) if (std::find(marks, marks + 6, m) == marks + 6) all.push_back(m); pal = std::move(all); }
                 u32 listO = (u32)mlist.size(); if (wide) { mlist.resize(listO + 2 + 2 * pal.size()); View w{mlist, g.be}; w.w16(listO, (u16)pal.size()); for (size_t i = 0; i < pal.size(); i++) w.w16(listO + 2 + 2 * i, (u16)matrixOf(pal[i])); } else { mlist.push_back((u8)pal.size()); for (int p : pal) mlist.push_back((u8)matrixOf(p)); }
                 u32 base = vcount[ref->vb]; auto& o = vout[ref->vb]; size_t at = o.size(); o.resize(at + vs.size() * st); View w{o, g.vbe}; vcount[ref->vb] += (u32)vs.size();
                 for (u32 v : vs) { auto& mv = P.mesh.verts[v]; auto& q = A.verts[mv.src]; memcpy(&o[at], proto.data(), st);

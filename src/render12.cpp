@@ -21,6 +21,8 @@
 #include "render_shared.h"
 typedef D3D12_GPU_VIRTUAL_ADDRESS VA;
 struct Stream { SIZE_T SizeInBytes; void* pPipelineStateSubobjectStream; };                   // D3D12_PIPELINE_STATE_STREAM_DESC
+static const GUID LIBRARY0 = {0xc64226a8, 0x9201, 0x46af, {0xb4, 0xcc, 0x53, 0xfb, 0x9f, 0xf7, 0x41, 0x4f}};
+static const GUID LIBRARY1 = {0x80eabf42, 0x2568, 0x4e5e, {0xbd, 0x82, 0xc3, 0x7f, 0x86, 0x96, 0x1d, 0xc3}};
 static const GUID DEVICE2 = {0x30baa41e, 0xb15b, 0x475c, {0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28}};
 
 // ---- Which GPU addresses the processor can reach ------------------------------------------------------------------
@@ -44,7 +46,8 @@ static u8* reach(VA va, u64& room) { auto i = mem.upper_bound(va); if (i == mem.
 // ---- Descriptors --------------------------------------------------------------------------------------------------
 // What every descriptor points at, by its own address. Heaps come and go, may be older than this mod or reuse each other's
 // addresses, so none of this depends on knowing them. Written from many threads at once, hence no locks.
-struct View12 { VA va = 0; u64 size = 0; };
+struct View12 { VA va = 0; u64 size = 0; u32 when = 0; };      // when: number of the draw call before which it was written
+static std::atomic<u32> clock12{0};
 struct Page { std::atomic<u64> id{0}; std::atomic<View12*> v{nullptr}; }; constexpr size_t PAGES = 1 << 16; static Page pages[PAGES]; static std::atomic<u32> viewStep{0};
 static std::atomic<u64> nViews{0}, nCopied{0}, nBlank{0};
 static View12* viewAt(SIZE_T c, bool make) {
@@ -52,8 +55,8 @@ static View12* viewAt(SIZE_T c, bool make) {
         if (is == id) { View12* v = p.v; if (!v) { if (!make) return nullptr; auto x = new View12[256]; if (p.v.compare_exchange_strong(v, x)) v = x; else delete[] x; } return v + (k & 255); } }
     return nullptr;
 }
-static void setView(SIZE_T c, VA va, u64 size) { if (auto v = viewAt(c, va != 0)) { *v = {va, size}; if (va) nViews++; } }
-static void copyViews(SIZE_T d, SIZE_T s, u32 n) { u32 st = viewStep; for (u32 i = 0; i < n; i++) { auto q = viewAt(s + (SIZE_T)i * st, false); View12 v = q ? *q : View12{}; if (v.va) nCopied++; else nBlank++; if (auto p = viewAt(d + (SIZE_T)i * st, v.va != 0)) *p = v; } }
+static void setView(SIZE_T c, VA va, u64 size) { if (auto v = viewAt(c, va != 0)) { *v = {va, size, clock12}; if (va) nViews++; } }
+static void copyViews(SIZE_T d, SIZE_T s, u32 n) { u32 st = viewStep; for (u32 i = 0; i < n; i++) { auto q = viewAt(s + (SIZE_T)i * st, false); View12 v = q ? *q : View12{}; if (v.va) nCopied++; else nBlank++; v.when = clock12; if (auto p = viewAt(d + (SIZE_T)i * st, v.va != 0)) *p = v; } }
 struct Table { SIZE_T cpu = 0; u64 gpu = 0; u32 count = 0; };       // the heap a command list reads its tables from
 static Table tableOf(ID3D12DescriptorHeap* h) { D3D12_DESCRIPTOR_HEAP_DESC d = h->GetDesc(); if (d.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !(d.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) return {}; return {h->GetCPUDescriptorHandleForHeapStart().ptr, h->GetGPUDescriptorHandleForHeapStart().ptr, d.NumDescriptors}; }
 
@@ -61,7 +64,7 @@ static Table tableOf(ID3D12DescriptorHeap* h) { D3D12_DESCRIPTOR_HEAP_DESC d = h
 struct Range { VA va; u64 size; int arg; u32 entry; };     // size 0: open ended
 struct Copy { VA to, from; u64 size; };
 struct Arg { u8 kind = 0; u32 n = 0; u64 v = 0; };         // 1: constant buffer address, 2: table, 3: buffer address, 4: plain values
-struct Part { int sim, batch; Arg arg[32]; void *pso, *sig; Table heap; };
+struct Seen { int arg; u32 entry; View12 v; }; struct Part { int sim, batch; Arg arg[32]; void *pso, *sig; Table heap; u32 when; std::vector<Seen> seen; };      // seen: what its tables held at the time of the call
 struct ListState { Arg arg[32]; void *pso = nullptr, *sig = nullptr; Table heap; std::vector<Part> parts; std::vector<Copy> copies; };
 static std::shared_mutex listMx; static std::unordered_map<void*, std::unique_ptr<ListState>> lists;
 static ListState& stateOf(void* c) {
@@ -69,7 +72,7 @@ static ListState& stateOf(void* c) {
     { std::shared_lock<std::shared_mutex> l(listMx); auto i = lists.find(c); if (i != lists.end()) { lc = c; return *(ls = i->second.get()); } }
     std::unique_lock<std::shared_mutex> l(listMx); auto& p = lists[c]; if (!p) p = std::make_unique<ListState>(); lc = c; return *(ls = p.get());
 }
-static std::atomic<u64> nLists{0}, nWaited{0}, nSearch{0}; static double searchTime = 0; static u32 frameNo = 0; static std::atomic<u64> nIndexed{0}, nPlain{0}, nIndirect{0}, nOurs{0}, nMissed{0}, nPatched{0}; static std::atomic<u32> biggest{0};
+static std::atomic<u64> nLists{0}, nWaited{0}, nSearch{0}; static double searchTime = 0, workTime = 0; static u32 frameNo = 0; static std::atomic<u64> nIndexed{0}, nPlain{0}, nIndirect{0}, nOurs{0}, nMissed{0}, nPatched{0}; static std::atomic<u32> biggest{0};
 
 typedef ID3D12GraphicsCommandList CL; typedef ID3D12Device DV;
 #define HK(ret, name, ...) static Hook<ret STDMETHODCALLTYPE(__VA_ARGS__)> name
@@ -83,11 +86,12 @@ HK(void, kCopyD, DV*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, UIN
 static void hookList(CL* c);
 // Windows gives a command list a different set of functions depending on what is being recorded, so each new set is hooked when it appears.
 static inline void look(CL* c) { static thread_local void* was[5]; void** v = *(void***)c; static const int k[5] = {13, 32, 38, 30, 40}; bool same = true; for (int i = 0; i < 5; i++) if (was[i] != v[k[i]]) { same = false; was[i] = v[k[i]]; } if (!same) hookList(c); }
+static void keepTables(Part& p);
 static void drawn(CL* c, UINT n) {
-    nIndexed++; if (n > biggest) biggest = n; if (!wanted[n & 8191]) return;
+    nIndexed++; clock12++; if (n > biggest) biggest = n; if (!wanted[n & 8191]) return;
     try { std::vector<std::pair<int, int>> hits; { std::lock_guard<std::mutex> l(rigMx); for (size_t s = 0; s < sims.size(); s++) for (size_t b = 0; b < sims[s]->rig.batches.size(); b++) { auto& q = sims[s]->rig.batches[b]; if (n == q.count[0] || n == q.count[1] || n == q.count[2]) hits.push_back({(int)s, (int)b}); } } if (hits.empty()) return;
         { bool list = false; for (auto& h : hits) list |= sims[h.first]->rig.batches[h.second].count[0] == n; if (list) hits.erase(std::remove_if(hits.begin(), hits.end(), [&](auto& h) { return sims[h.first]->rig.batches[h.second].count[0] != n; }), hits.end()); }
-        nOurs++; auto& S = stateOf(c); for (auto& h : hits) { Part p{h.first, h.second, {}, S.pso, S.sig, S.heap}; std::copy(S.arg, S.arg + 32, p.arg); S.parts.push_back(p); } } catch (...) {}
+        nOurs++; auto& S = stateOf(c); for (auto& h : hits) { Part p{h.first, h.second, {}, S.pso, S.sig, S.heap, clock12, {}}; std::copy(S.arg, S.arg + 32, p.arg); keepTables(p); S.parts.push_back(std::move(p)); } } catch (...) {}
 }
 // The memory a part's draw call can read. Tables are read as late as possible, because they may be filled in after the call.
 // Which registers a vertex shader reads buffers from, out of its compiled code (declarations of DXBC, or the validation data of DXIL).
@@ -101,7 +105,12 @@ static std::shared_ptr<std::vector<Use>> readUses(const u8* p, size_t n) {
         else if (!memcmp(p + o, "PSV0", 4)) { ok = true; size_t t = d + 4 + at(d); u32 k = at(t), z = at(t + 4); if (k && z >= 16) for (u32 i = 0; i < k && t + 8 + (size_t)z * (i + 1) <= end; i++) { size_t q = t + 8 + (size_t)z * i; u32 kind = at(q); if (kind >= 2 && kind <= 5) out->push_back({kind != 2, at(q + 4), at(q + 8), at(q + 12)}); } } }
     return ok ? out : nullptr;
 }
-static void noteUses(void* o, const void* p, size_t n) { auto u = o && p ? readUses((const u8*)p, n) : nullptr; std::unique_lock<std::shared_mutex> l(useMx); uses[o] = u; exactOf.clear(); }
+static std::atomic<u32> nPso{0}, nPsoRead{0}, nPsoLib{0};
+static void noteUses(void* o, const void* p, size_t n) {
+#ifdef NO_SHADER                                            // test build: as if the shaders could not be read
+    return;
+#endif
+    auto u = o && p ? readUses((const u8*)p, n) : nullptr; nPso++; nPsoRead += !!u; std::unique_lock<std::shared_mutex> l(useMx); uses[o] = u; exactOf.clear(); }
 // Which entries of each table a root signature really gives to the shaders. What lies beyond belongs to other draw calls.
 struct Reg { int arg; u32 at, count, space, base; bool srv; }; struct Layout12 { std::vector<std::pair<u32, u32>> spans[32]; std::vector<Reg> regs; }; static std::shared_mutex sigMx; static std::unordered_map<void*, std::shared_ptr<Layout12>> sigs;
 static void noteSignature(void* o, const void* p, size_t n) {
@@ -132,6 +141,12 @@ static bool rangeAt(const Part& p, const Layout12* L, int i, u32 e, Range& r) {
     auto& a = p.arg[i]; if (a.kind == 1 || a.kind == 3) { r = {a.v, 0, i, 0}; return !e; }
     if (L) { bool in = false; for (auto& s : L->spans[i]) in |= e >= s.first && e < s.second; if (!in) return false; }
     if (a.kind != 2 || a.v < p.heap.gpu) return false; u64 k = (a.v - p.heap.gpu) / viewStep + e; if (k >= p.heap.count) return false; auto v = viewAt(p.heap.cpu + (SIZE_T)k * viewStep, false); if (!v || !v->va || v->size < 96) return false; r = {v->va, v->size, i, e}; return true;
+}
+static void keepTables(Part& p) {
+#ifndef SEARCH_ONLY
+    auto L = layoutOf(p.sig); if (!viewStep) return; const std::vector<std::pair<u32, u32>> all{{0, 64}};
+    for (int i = 0; i < 32; i++) if (p.arg[i].kind == 2 && p.arg[i].v >= p.heap.gpu) for (auto& s : L ? L->spans[i] : all) for (u32 e = s.first; e < std::min(s.second, s.first + 64); e++) { u64 k = (p.arg[i].v - p.heap.gpu) / viewStep + e; if (k >= p.heap.count) break; auto v = viewAt(p.heap.cpu + (SIZE_T)k * viewStep, false); if (v && v->va && v->size >= 48 * 10) p.seen.push_back({i, e, *v}); }
+#endif
 }
 // Tables lie one after the other: what comes after the start of the next one is not this one's.
 static bool bounds = false;      // matrices have been found that way, so nothing beyond is ever used
@@ -170,12 +185,19 @@ static std::mutex codeMx; static std::unordered_map<void*, std::shared_ptr<Bytes
 static void noteCode(void* o, const void* p, size_t n) { if (!o || !p || !n || n > (1 << 20) || nPatched) return; u64 h = fnv(p, n); std::lock_guard<std::mutex> l(codeMx); auto& c = codes[h]; if (!c) { if (codeBytes > (64 << 20)) return; codeBytes += n; c = std::make_shared<Bytes>((const u8*)p, (const u8*)p + n); } codeOf[o] = c; }
 template <int I> static HRESULT STDMETHODCALLTYPE dMkPso(DV* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* q, REFIID i, void** o) { HRESULT h = kMkPso.orig[I](d, q, i, o); if (SUCCEEDED(h) && enabled && o && q) try { noteUses(*o, q->VS.pShaderBytecode, q->VS.BytecodeLength); noteCode(*o, q->VS.pShaderBytecode, q->VS.BytecodeLength); } catch (...) {} return h; }
 template <int I> static HRESULT STDMETHODCALLTYPE dMkSig(DV* d, UINT n, const void* p, SIZE_T z, REFIID i, void** o) { HRESULT h = kMkSig.orig[I](d, n, p, z, i, o); if (SUCCEEDED(h) && enabled && o) try { noteSignature(*o, p, z); noteCode(*o, p, z); } catch (...) {} return h; }
-template <int I> static HRESULT STDMETHODCALLTYPE dMkPsoS(DV* d, const Stream* q, REFIID i, void** o) { HRESULT h = kMkPsoS.orig[I](d, q, i, o);
-    if (SUCCEEDED(h) && enabled && o && q) try { auto b = (const u8*)q->pPipelineStateSubobjectStream; for (size_t a = 0; b && a + 24 <= q->SizeInBytes; a += 8) { const void* p; size_t n; memcpy(&p, b + a + 8, 8); memcpy(&n, b + a + 16, 8); if (*(const u32*)(b + a) == 1 /* vertex shader */ && p && n > 32 && n < (1 << 20) && (size_t)p > 65536 && !IsBadReadPtr(p, 4) && !memcmp(p, "DXBC", 4)) { noteUses(*o, p, n); noteCode(*o, p, n); break; } } } catch (...) {} return h; }
+static void noteStream(void* o, const Stream* q) {
+    auto b = (const u8*)q->pPipelineStateSubobjectStream; for (size_t a = 0; b && a + 24 <= q->SizeInBytes; a += 8) { const void* p; size_t n; memcpy(&p, b + a + 8, 8); memcpy(&n, b + a + 16, 8); if (*(const u32*)(b + a) == 1 /* vertex shader */ && p && n > 32 && n < (1 << 20) && (size_t)p > 65536 && !IsBadReadPtr(p, 4) && !memcmp(p, "DXBC", 4)) { noteUses(o, p, n); noteCode(o, p, n); break; } }
+}
+template <int I> static HRESULT STDMETHODCALLTYPE dMkPsoS(DV* d, const Stream* q, REFIID i, void** o) { HRESULT h = kMkPsoS.orig[I](d, q, i, o); if (SUCCEEDED(h) && enabled && o && q) try { noteStream(*o, q); } catch (...) {} return h; }
+// Pipelines stored on disk are loaded by name, but their description comes along.
+HK(HRESULT, kLoad, IUnknown*, LPCWSTR, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**); HK(HRESULT, kLoadS, IUnknown*, LPCWSTR, const Stream*, REFIID, void**);
+template <int I> static HRESULT STDMETHODCALLTYPE dLoad(IUnknown* t, LPCWSTR w, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* q, REFIID i, void** o) { HRESULT h = kLoad.orig[I](t, w, q, i, o); if (SUCCEEDED(h) && enabled && o && q) try { nPsoLib++; noteUses(*o, q->VS.pShaderBytecode, q->VS.BytecodeLength); noteCode(*o, q->VS.pShaderBytecode, q->VS.BytecodeLength); } catch (...) {} return h; }
+template <int I> static HRESULT STDMETHODCALLTYPE dLoadS(IUnknown* t, LPCWSTR w, const Stream* q, REFIID i, void** o) { HRESULT h = kLoadS.orig[I](t, w, q, i, o); if (SUCCEEDED(h) && enabled && o && q) try { nPsoLib++; noteStream(*o, q); } catch (...) {} return h; }
 
 // ---- Just before submission --------------------------------------------------------------------------------------------
-struct Shape { size_t at; int layout; }; static std::vector<Shape> shapes;      // where in a buffer matrices were found before
-static u64 nExact = 0, nTried = 0, nOther = 0; static std::unordered_set<void*> trusted;      // pipelines whose own registers have led to the matrices
+struct Shape { size_t at; int layout; u32 hits; }; static std::vector<Shape> shapes;      // where in a buffer matrices were found before
+struct Learnt { u32 draws = 0; std::map<std::pair<int, u32>, u32> hits; }; static std::unordered_map<void*, Learnt> learnt;      // for pipelines whose shader is not known: which entries keep leading to the matrices
+static u64 nExact = 0, nTried = 0, nOther = 0, nLearnt = 0, nEarlier = 0, nNear = 0, nWeak = 0; static std::unordered_set<void*> trusted;      // pipelines whose own registers have led to the matrices
 static u32 lastFrame = ~0u, searches = 0; static LONGLONG lastTime = 0, quietUntil = 0; static bool stepped = false; static u64 nDirect = 0;
 // Copies out of memory that is meant for the graphics card, where ordinary reads are very slow.
 static void pull(void* to, const u8* p, size_t n) {
@@ -193,10 +215,11 @@ static bool certain(const float* f, size_t n, const RigBatch& b, int layout) {
     if (!isPalette(f, n, b, {0, layout})) return false; size_t st = matrixStride(layout); int other = 0, equal = 0, rep = 0;
     for (size_t i = 1; i < b.slot.size(); i++) { if (b.same[i] != (int)i) { rep++; continue; } other++; equal += !memcmp(f + st * i, f + st * (i - 1), st * 4); } return rep >= 1 && other >= 3 && equal * 2 < other;
 }
-// No vertex uses the last entry of a list, it only repeats a marker. This pattern there says "already corrected", in the data itself:
+// No vertex uses the four repeats in a list. This pattern there says "already corrected", in the data itself:
 // whatever happens to the memory afterwards, a list can never be corrected twice.
 static const float STAMP[12] = {0, 0, 0, 0, 0, 0, 0, 7.0625e-12f, 0, 0, 0, 5.03125e-12f};
-static bool stamped(const float* f, const RigBatch& b, int layout) { return !memcmp(f + matrixStride(layout) * (b.slot.size() - 1), STAMP, sizeof STAMP); }
+constexpr size_t MARK = 9;                                  // the last of the four repeats
+static bool stamped(const float* f, const RigBatch& b, int layout) { return b.slot.size() > MARK && !memcmp(f + matrixStride(layout) * MARK, STAMP, sizeof STAMP); }
 
 constexpr size_t OVERLAP = 4096;
 static void scan(const u8* p, u64 n, const std::vector<Key>& keys, std::vector<Spot>& out, const std::vector<u32>& phases) {
@@ -208,7 +231,7 @@ static void scan(const u8* p, u64 n, const std::vector<Key>& keys, std::vector<S
     auto fetch = [&](const u8* from, u8* to, size_t len) { for (size_t i = 0; i < len; i += 64) for (int k = 0; k < 64; k += 16) _mm_store_si128((__m128i*)(to + i + k), _mm_stream_load_si128((__m128i*)(from + i + k))); };
     // Once the layout is known only a few places have to be looked at.
     if (!phases.empty()) { const u8* a = (const u8*)(((size_t)p + 255) & ~(size_t)255); size_t big = 0; for (auto& k : keys) big = std::max(big, sims[k.sim]->rig.batches[k.batch].slot.size() * matrixStride(foundLayout) * 4);
-        std::set<size_t> ends; for (auto& k : keys) ends.insert((sims[k.sim]->rig.batches[k.batch].slot.size() - 1) * matrixStride(foundLayout) * 4);      // where the mark of a corrected list would be
+        std::set<size_t> ends{MARK * matrixStride(foundLayout) * 4};      // where the mark of a corrected list would be
         for (const u8* c = a; c + 256 <= q + n; c += 256) for (u32 ph : phases) { const u8* at = c + ph; if (at + 48 > q + n) continue; alignas(16) float h[12]; for (int k = 0; k < 3; k++) _mm_store_si128((__m128i*)(h + 4 * k), _mm_stream_load_si128((__m128i*)(at + 16 * k)));
             float x = h[0] * h[0] + h[1] * h[1] + h[2] * h[2]; if (!(x > .25f && x < 4)) continue; float y = h[4] * h[4] + h[5] * h[5] + h[6] * h[6], z = h[0] * h[4] + h[1] * h[5] + h[2] * h[6]; if (!(std::fabs(x - y) < .02f * x && std::fabs(z) < .02f * x)) continue;
             bool old = false; for (size_t e : ends) if (!old && at + e + 48 <= q + n) { alignas(16) float t[12]; for (int k = 0; k < 3; k++) _mm_store_si128((__m128i*)(t + 4 * k), _mm_stream_load_si128((__m128i*)(at + e + 16 * k))); old = !memcmp(t, STAMP, sizeof STAMP); } if (old) { out.push_back({(u8*)at, 0, -1}); continue; }
@@ -235,29 +258,47 @@ template <class C> static void diagnose(const Part& p, const std::vector<Range>&
     for (auto& r : data) { u64 room = 0; u8* q = cpu(r, room); u64 t[4] = {(u64)r.arg, r.entry, r.size, q ? room : 0}; put("range", t, sizeof t); if (q && o.size() < (6 << 20)) put("data", q, (size_t)std::min<u64>(room, 65536)); }
     std::vector<u64> m; for (auto& x : mem) { m.push_back(x.first); m.push_back(x.second.size); } put("memory", m.data(), m.size() * 8); saveDiagnostic(o);
 }
+static u64 poseOf(const Found& x) { auto& b = sims[x.sim]->rig.batches[x.batch]; size_t st = matrixStride(x.layout); u64 h = 1 + x.layout; for (int m : b.mark) if (m >= 0) h = fnv(&x.m[st * m], st * 4, h); return h ? h : 1; }      // which pose a list belongs to, by its markers
 static void submit(ID3D12CommandList* const* cl, UINT n) {
     std::vector<ListState*> ls; bool any = false; { std::shared_lock<std::shared_mutex> l(listMx); for (UINT i = 0; i < n; i++) { auto k = lists.find(cl[i]); if (k == lists.end()) continue; ls.push_back(k->second.get()); any |= !k->second->parts.empty(); } }
     static std::mutex cMx; static std::map<VA, Copy> recent; { std::lock_guard<std::mutex> l(cMx); for (auto s : ls) { for (auto& c : s->copies) recent[c.to] = c; s->copies.clear(); } if (recent.size() > 60000) recent.clear(); }
     if (!any) return; std::lock_guard<std::mutex> lr(rigMx); std::shared_lock<std::shared_mutex> lm(memMx);
     u32 f = frames; LONGLONG now = ticks(); if (f != lastFrame || (!f && seconds(now - lastTime) > .006)) { lastFrame = f; stepped = false; frameNo++; for (auto& s : sims) s->begin(); }
     auto cpu = [&](const Range& r, u64& room) -> u8* { u8* p = reach(r.va, room); if (!p) { std::lock_guard<std::mutex> l(cMx); auto i = recent.upper_bound(r.va); if (i != recent.begin()) { --i; u64 o = r.va - i->first; if (o < i->second.size && (p = reach(i->second.from + o, room))) room = std::min(room, i->second.size - o); } } if (p && r.size) room = std::min(room, r.size); return p; };
-    std::vector<Found> found; std::unordered_set<const u8*> taken; std::vector<Part> open; std::set<std::pair<int, int>> drawnNow; bool any2 = false; int done = 0;
-    auto take = [&](u8* p, int layout, int sim, int batch) { auto& b = sims[sim]->rig.batches[batch]; size_t w = matrixStride(layout) * b.slot.size(); if (taken.count(p)) return true; Found x{p, layout, sim, batch, {}}; x.m.resize(w); pull(x.m.data(), p, w * 4); if (stamped(x.m.data(), b, layout)) { taken.insert(p); done++; return true; } if (!isPalette(x.m.data(), w, b, {0, layout})) return false; taken.insert(p); found.push_back(std::move(x)); return true; };
+    std::vector<Found> found; std::unordered_set<const u8*> taken; std::vector<Part> open, doubtful; std::set<std::pair<int, int>> drawnNow; bool any2 = false; int done = 0;
+    auto take = [&](u8* p, int layout, int sim, int batch) { auto& b = sims[sim]->rig.batches[batch]; size_t w = matrixStride(layout) * b.slot.size(); if (taken.count(p)) return 1; Found x{p, layout, sim, batch, {}}; x.m.resize(w); pull(x.m.data(), p, w * 4); if (stamped(x.m.data(), b, layout)) { taken.insert(p); done++; return 1; } if (!isPalette(x.m.data(), w, b, {0, layout})) return 0; taken.insert(p); found.push_back(std::move(x)); return 2; };      // 1: corrected before. That may be a leftover, so it does not prove that this is the list in use
     for (auto s : ls) { for (auto& part : s->parts) { if ((size_t)part.sim >= sims.size()) continue; auto& b = sims[part.sim]->rig.batches[part.batch]; drawnNow.insert({part.sim, part.batch}); size_t k = b.slot.size(); bool hit = false; Range r;
             auto L = layoutOf(part.sig); auto own = exact(part, L.get()); const size_t need = 48 * k; bool sure = own && trusted.count(part.pso);
-            // Every list in this buffer that is this part's: a shader may read last frame's bones as well.
-            auto look = [&](const Range& r, const char* how) { if (r.size && r.size < need) return false; u64 room; u8* p = cpu(r, room); if (!p || room < need) return false; bool got = false; for (auto& z : shapes) if (z.at * 4 + matrixStride(z.layout) * k * 4 <= room) got |= take(p + z.at * 4, z.layout, part.sim, part.batch); if (got) return true;
+            // Every list in this buffer that is this part's: a shader may read last frame's bones as well. Once it is clear where in
+            // a buffer the lists begin, no other place counts.
+            auto look = [&](const Range& r, const char* how) { if (r.size && r.size < need) return 0; u64 room; u8* p = cpu(r, room); if (!p || room < need) return 0; int got = 0; const bool fixed = !shapes.empty() && shapes[0].hits >= 20;
+                for (size_t i = 0; i < (fixed ? 1 : shapes.size()); i++) { auto& z = shapes[i]; if (z.at * 4 + matrixStride(z.layout) * k * 4 <= room) if (int g = take(p + z.at * 4, z.layout, part.sim, part.batch)) z.hits++, got = std::max(got, g); } if (got || fixed) return got;
                 size_t len = (size_t)std::min<u64>(room, r.size ? 65536 : 16384) / 4; std::vector<float> copy(len); pull(copy.data(), p, len * 4); Palette q;
-                for (size_t from = 0; findPalette(copy.data(), len, b, from, q); from = q.at + matrixStride(q.layout) * k) { bool known = false; for (auto& z : shapes) known |= z.at == q.at && z.layout == q.layout; if (!known && shapes.size() < 12) { shapes.push_back({q.at, q.layout}); if (shapes.size() == 1) sayRunning("Direct3D 12", q.layout); logf("physics: bone matrices %s, argument %d/%u, offset %zu, buffer of %llu", how, r.arg, r.entry, q.at * 4, (unsigned long long)r.size); } got |= take(p + q.at * 4, q.layout, part.sim, part.batch); if (!r.size) break; } return got; };
-            if (own) { for (auto& e : *own) if (rangeAt(part, L.get(), e.first, e.second, r)) hit |= look(r, "where the shader reads them"); if (hit) { nExact++; if (!sure) trusted.insert(part.pso); } else if (sure) nOther++; }
+                for (size_t from = 0; findPalette(copy.data(), len, b, from, q); from = q.at + matrixStride(q.layout) * k) { bool known = false; for (auto& z : shapes) known |= z.at == q.at && z.layout == q.layout; if (!known && shapes.size() < 12) { shapes.push_back({q.at, q.layout, 1}); if (shapes.size() == 1) sayRunning("Direct3D 12", q.layout); logf("physics: bone matrices %s, argument %d/%u, offset %zu, buffer of %llu", how, r.arg, r.entry, q.at * 4, (unsigned long long)r.size); } got = std::max(got, take(p + q.at * 4, q.layout, part.sim, part.batch)); if (!r.size) break; } return got; };
+            bool weak = false; auto sureOf = [&](int got) { weak |= got == 1; return got == 2; };
+            if (own) { for (auto& e : *own) if (rangeAt(part, L.get(), e.first, e.second, r)) hit |= look(r, "where the shader reads them") > 0; if (hit) { nExact++; if (!sure) trusted.insert(part.pso); } }
+            Learnt* T = own ? nullptr : &learnt[part.pso]; if (T) { T->draws++; if (T->draws > 16) for (auto& e : T->hits) if (e.second * 10 >= T->draws * 9 && rangeAt(part, L.get(), e.first.first, e.first.second, r) && sureOf(look(r, "at the usual entry"))) { e.second++; hit = true; } nLearnt += hit; }
+            // The table may have been filled anew since the call.
+            if (!hit) { for (auto& e : part.seen) { bool mine = !own; if (own) for (auto& o : *own) mine |= o.first == e.arg && o.second == e.entry; if (!mine) continue; int got = look({e.v.va, e.v.size, e.arg, e.entry}, "in the table as it was at the call"); if (own ? got > 0 : sureOf(got)) hit = true; } nEarlier += hit; }
+            if (!hit && sure) nOther++;
             // The shader is not known: every list of this part among the data at hand. Leftovers do no harm, a list left out would.
-            if (!hit && !sure && now >= quietUntil && seconds(ticks() - now) < .008) { searches++; std::vector<Range> data = rangesOf(part, 1024); for (int past = 0; past < 2 && !hit && !(past && bounds); past++) for (auto& r : data) if (beyond(part, r.arg, r.entry) == !!past && look(r, "among the data at hand")) { hit = true; if (!past) bounds = true; } nTried += hit;
+            if (!hit && !sure && now >= quietUntil && seconds(ticks() - now) < .008) { searches++; std::vector<Range> data = rangesOf(part, 1024); for (int past = 0; past < 2 && !hit && !(past && bounds); past++) for (auto& r : data) if (beyond(part, r.arg, r.entry) == !!past && sureOf(look(r, "among the data at hand"))) { hit = true; if (T) T->hits[{r.arg, r.entry}]++; if (!past) bounds = true; } nTried += hit;
                 if (!hit && shapes.empty() && searches % 200 == 0) { quietUntil = now + (LONGLONG)(1 / seconds(1)); static int told = 0; if (told++ < 3) { std::string t; char x[96]; for (int i = 0; i < 32; i++) if (part.arg[i].kind) { snprintf(x, sizeof x, " %d=%s", i, part.arg[i].kind == 1 ? "constants" : part.arg[i].kind == 2 ? "table" : part.arg[i].kind == 3 ? "buffer" : "values"); t += x; if (part.arg[i].kind == 2) { snprintf(x, sizeof x, "@%lld", part.heap.count ? (long long)(part.arg[i].v - part.heap.gpu) / (long long)viewStep : -1ll); t += x; } } snprintf(x, sizeof x, "; heap of %u; views %llu, copied %llu, blank %llu; data:", part.heap.count, (unsigned long long)nViews, (unsigned long long)nCopied, (unsigned long long)nBlank); t += x; for (auto& r : data) { u64 room = 0; bool c = cpu(r, room); snprintf(x, sizeof x, " %d/%u:%llu%s", r.arg, r.entry, (unsigned long long)r.size, c ? "" : "(gpu only)"); if (t.size() < 1500) t += x; } logf("physics: no bone matrices bound directly for a part with %zu bones; arguments:%s", k, t.c_str()); if (told == 1) diagnose(part, data, cpu); } } }
             nDirect += hit;
-            if (hit) { nPatched++; any2 = true; } else open.push_back(part); }
+            if (hit) { nPatched++; any2 = true; } else if (weak) { nPatched++; nWeak++; any2 = true; doubtful.push_back(part); } else open.push_back(part); }
         s->parts.clear(); }
+    // Parts whose list was not among their data, although others of the same pose were: look right around those, only for that pose.
+    static u32 fruitless[2] = {}, turn = 0; const int kind = open.empty(); if (kind) std::swap(open, doubtful); else open.insert(open.end(), doubtful.begin(), doubtful.end()); const size_t missing = kind ? 0 : open.size() - doubtful.size(); static double spent = 0; static u32 spentIn = 0; if (spentIn != frameNo) { spentIn = frameNo; spent = 0; }
+    static std::set<std::pair<int, u64>> poses; static std::map<VA, std::pair<u64, u64>> where; static std::set<u32> phase; static u32 posesIn = 0; if (posesIn != frameNo) { posesIn = frameNo; poses.clear(); } if (!found.empty()) where.clear();      // this frame's poses, and where the latest lists were
+    for (auto& x : found) { foundLayout = x.layout; poses.insert({x.sim, poseOf(x)}); for (auto& m : mem) if (x.at >= m.second.cpu && x.at < m.second.cpu + m.second.size) { u64 o = x.at - m.second.cpu; auto w = where.insert({m.first, {o, o}}).first; w->second.first = std::min(w->second.first, o); w->second.second = std::max(w->second.second, o); } if (phase.size() < 5) phase.insert((u32)((size_t)x.at & 255)); }
+    if (!open.empty() && !poses.empty() && spent < .0015 && (fruitless[kind] < 60 || ++turn % 8 == 0)) { LONGLONG t0 = ticks(); std::vector<Key> keys;
+        for (auto& p : open) { auto& b = sims[p.sim]->rig.batches[p.batch]; bool dup = b.slot.size() <= MARK; for (auto& k : keys) dup |= k.sim == p.sim && k.batch == p.batch; if (!dup) keys.push_back({p.sim, p.batch, (int)MARK - 1, b.same[MARK - 1]}); }
+        std::vector<u32> ph(phase.begin(), phase.end()); size_t had = found.size(); std::vector<Spot> spots; if (ph.size() <= 4) for (auto& w : where) { auto mi = mem.find(w.first); if (mi == mem.end()) continue; auto& m = mi->second; u64 a = (w.second.first > (256 << 10) ? w.second.first - (256 << 10) : 0) & ~255ull, e = std::min(m.size, w.second.second + (256 << 10)); for (; a < e && spent + seconds(ticks() - t0) < .0015; a += 65536) scan(m.cpu + a, std::min<u64>(65536 + OVERLAP, m.size - a), keys, spots, ph); }
+        for (auto& x : spots) if (x.layout >= 0 && !taken.count(x.at)) { size_t n = found.size(); if (take(x.at, x.layout, keys[x.key].sim, keys[x.key].batch) && found.size() > n && !poses.count({found.back().sim, poseOf(found.back())})) { taken.erase(x.at); found.pop_back(); } }
+        nNear += found.size() - had; fruitless[kind] = found.size() > had ? 0 : fruitless[kind] + 1; spent += seconds(ticks() - t0); }
+    open.resize(missing);
     if (!open.empty() && !any2) {
-        std::vector<Key> keys; for (auto& p : open) { auto& b = sims[p.sim]->rig.batches[p.batch]; size_t i = b.slot.size() - 2; bool dup = b.slot.size() < 3; for (auto& k : keys) dup |= k.sim == p.sim && k.batch == p.batch; if (!dup) keys.push_back({p.sim, p.batch, (int)i, b.same[i]}); }
+        std::vector<Key> keys; for (auto& p : open) { auto& b = sims[p.sim]->rig.batches[p.batch]; size_t i = MARK - 1; bool dup = b.slot.size() <= MARK; for (auto& k : keys) dup |= k.sim == p.sim && k.batch == p.batch; if (!dup) keys.push_back({p.sim, p.batch, (int)i, b.same[i]}); }
         size_t had = taken.size(); LONGLONG t0 = ticks();
         auto in = [&](VA va, Mapped& m, u64 lo, u64 hi, const std::vector<u32>& ph = {}) { hi = std::min(hi, m.size); if (lo >= hi) return; scanned += hi - lo; const u64 PIECE = 1 << 20; int n = (int)((hi - lo + PIECE - 1) / PIECE); std::vector<std::vector<Spot>> spots(n); const std::function<void(int)> piece = [&](int i) { u64 a = lo + i * PIECE; scan(m.cpu + a, std::min<u64>(PIECE + OVERLAP, hi - a), keys, spots[i], ph); }; if (ph.empty() || n > 8) helpers().share(n, piece); else for (int i = 0; i < n; i++) piece(i);
             for (auto& v : spots) for (auto& x : v) { if (x.layout < 0) { if (taken.insert(x.at).second) done++; } else if (!take(x.at, x.layout, keys[x.key].sim, keys[x.key].batch)) continue; if (x.layout < 0) continue; u64 o = x.at - m.cpu; bool first = homes.empty(); if (homes.size() >= 8 && !homes.count(va)) continue; auto& h = homes[va]; h.phases[(u32)((size_t)x.at & 255)]++; foundLayout = x.layout; Home::Span* sp = nullptr; for (size_t i = h.recent.size(); i-- > 0 && h.recent[i].frame == frameNo;) { auto& r = h.recent[i]; if (o + (1 << 20) >= r.lo && o <= r.hi + (1 << 20)) { sp = &r; break; } }      // finds far apart, such as leftovers, do not count as one stretch
@@ -281,19 +322,20 @@ static void submit(ID3D12CommandList* const* cl, UINT n) {
         if (taken.size() != had) nPatched += open.size(); else nMissed += open.size();
     } else { nMissed += open.size();
         for (auto& p : open) { static int told = 0; if (told >= 6 || lastFrame < 600) break; auto& B = sims[p.sim]->rig.batches[p.batch]; if (std::max(B.count[0], B.count[1]) < 9000) continue; told++;      // small ones are mostly other things that happen to have as many triangles
-            auto L = layoutOf(p.sig); auto own = exact(p, L.get()); if (told == 1) diagnose(p, rangesOf(p, 1024), cpu); std::string t; char x[64]; for (auto& r : rangesOf(p, 1024)) { u64 room = 0; bool c = cpu(r, room); snprintf(x, sizeof x, " %d/%u:%llu%s", r.arg, r.entry, (unsigned long long)r.size, c ? "" : "(gpu only)"); if (t.size() < 600) t += x; } std::string o; if (own) for (auto& e : *own) { snprintf(x, sizeof x, " %d/%u", e.first, e.second); o += x; } logf("physics: part %d/%d was drawn without correction; layout %s, the shader reads:%s; its data:%s", p.sim, p.batch, L ? "known" : "unknown", own ? o.c_str() : " unknown", t.c_str()); } }
+            auto L = layoutOf(p.sig); auto own = exact(p, L.get()); if (told == 1) diagnose(p, rangesOf(p, 1024), cpu); std::string t; char x[96]; for (auto& r : rangesOf(p, 1024)) { u64 room = 0; bool c = cpu(r, room); auto v = p.arg[r.arg].kind == 2 ? viewAt(p.heap.cpu + (SIZE_T)((p.arg[r.arg].v - p.heap.gpu) / viewStep + r.entry) * viewStep, false) : nullptr; snprintf(x, sizeof x, " %d/%u:%llu@%d%s", r.arg, r.entry, (unsigned long long)r.size, v ? (int)(v->when - p.when) : 0, c ? "" : "(gpu only)"); if (t.size() < 700) t += x; }
+            t += "; at the call:"; for (auto& e : p.seen) { snprintf(x, sizeof x, " %d/%u:%llu", e.arg, e.entry, (unsigned long long)e.v.size); if (t.size() < 1000) t += x; } std::string o; if (own) for (auto& e : *own) { snprintf(x, sizeof x, " %d/%u", e.first, e.second); o += x; } logf("physics: part %d/%d was drawn without correction; layout %s, the shader reads:%s; its data:%s", p.sim, p.batch, L ? "known" : "unknown", own ? o.c_str() : " unknown", t.c_str()); } }
     if (found.empty()) return; direct12 = true;
     // Memory can hold several poses at once: this frame's, one left over, the next one half written. They are told apart by the
     // marker bones every list carries, and each is corrected by itself.
     struct Group { int sim; u64 key; std::vector<size_t> items; bool real = true; }; std::vector<Group> groups;
-    for (size_t i = 0; i < found.size(); i++) { auto& x = found[i]; auto& b = sims[x.sim]->rig.batches[x.batch]; size_t st = matrixStride(x.layout); u64 h = 1 + x.layout; for (int m : b.mark) if (m >= 0) h = fnv(&x.m[st * m], st * 4, h); if (!h) h = 1;
+    for (size_t i = 0; i < found.size(); i++) { auto& x = found[i]; auto& b = sims[x.sim]->rig.batches[x.batch]; size_t st = matrixStride(x.layout); u64 h = poseOf(x);
         Group* g = nullptr; for (auto& y : groups) if (y.sim == x.sim && y.key == h) g = &y; if (!g) { groups.push_back({x.sim, h, {}, true}); g = &groups.back(); } g->items.push_back(i);
-        Xf m = readMatrix(&x.m[st * b.same[b.slot.size() - 1]], x.layout); if (dot(m.m.c[0], cross(m.m.c[1], m.m.c[2])) < 0) g->real = false; }      // mirror images do not move time on
+        Xf m = readMatrix(&x.m[st * b.same[0]], x.layout); if (dot(m.m.c[0], cross(m.m.c[1], m.m.c[2])) < 0) g->real = false; }      // mirror images do not move time on
     std::vector<Group*> order;
     for (auto& g : groups) { auto& s = *sims[g.sim]; s.use(g.key); for (size_t i : g.items) { auto& x = found[i]; auto& b = s.rig.batches[x.batch]; size_t st = matrixStride(x.layout); for (size_t k = 0; k < b.slot.size(); k++) if (b.slot[k] < JOINT) s.capture(b.slot[k], readMatrix(&x.m[st * k], x.layout)); }
         if (!s.complete()) nWaited += g.items.size();      // bones not seen yet are taken from the pose before
         order.push_back(&g); }
-    auto write = [&](Group& g) { auto& s = *sims[g.sim]; for (size_t i : g.items) { auto& x = found[i]; auto& b = s.rig.batches[x.batch]; size_t st = matrixStride(x.layout), n = b.slot.size(); for (size_t k = 0; k < n; k++) writeMatrix(&x.m[st * k], x.layout, s.apply(b.slot[k], readMatrix(&x.m[st * k], x.layout))); if (n > 2) std::copy(STAMP, STAMP + 12, x.m.begin() + st * (n - 1)); memcpy(x.at, x.m.data(), x.m.size() * 4); nLists++; } };
+    auto write = [&](Group& g) { auto& s = *sims[g.sim]; for (size_t i : g.items) { auto& x = found[i]; auto& b = s.rig.batches[x.batch]; size_t st = matrixStride(x.layout), n = b.slot.size(); for (size_t k = 0; k < n; k++) writeMatrix(&x.m[st * k], x.layout, s.apply(b.slot[k], readMatrix(&x.m[st * k], x.layout))); if (n > MARK) std::copy(STAMP, STAMP + 12, x.m.begin() + st * MARK); memcpy(x.at, x.m.data(), x.m.size() * 4); nLists++; } };
     static float dt = 1 / 60.f; if (!stepped) { dt = lastTime ? (float)seconds(now - lastTime) : 1 / 60.f; lastTime = now; stepped = true; }
     for (size_t q = 0; q < sims.size(); q++) { auto& s = *sims[q]; Group* lead = nullptr; size_t most = 0; for (auto g : order) if ((size_t)g->sim == q) most = std::max(most, g->items.size());
         // Time moves on once per frame, with the fullest pose; of equals, the one written last.
@@ -303,7 +345,7 @@ static void submit(ID3D12CommandList* const* cl, UINT n) {
 }
 static void hookList(CL* c);
 template <int I> static void STDMETHODCALLTYPE dExec(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* l) {
-    if (enabled && !inside) { Inside g; try { submit(l, n); } catch (...) {}
+    if (enabled && !inside) { Inside g; try { LONGLONG t0 = ticks(); submit(l, n); workTime += seconds(ticks() - t0); } catch (...) {}
         static std::atomic<int> looks{0}; if (looks < 5000) { looks++; for (UINT i = 0; i < n; i++) { CL* c; if (l[i]->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT && SUCCEEDED(l[i]->QueryInterface(__uuidof(CL), (void**)&c))) { look(c); c->Release(); } } } }
     kExec.orig[I](q, n, l);
 }
@@ -319,6 +361,7 @@ static void hookList(CL* c) {
 static std::atomic<bool> connected{false};
 static void hookViews(DV* d) {
     { std::lock_guard<std::mutex> l(hookMx); attach(kMkCbv, d, 17, DETOURS(dMkCbv)); attach(kMkSrv, d, 18, DETOURS(dMkSrv)); attach(kCopyD, d, 23, DETOURS(dCopyD)); attach(kCopyS, d, 24, DETOURS(dCopyS)); attach(kMkPso, d, 10, DETOURS(dMkPso)); attach(kMkSig, d, 16, DETOURS(dMkSig)); DV* d2; if (SUCCEEDED(d->QueryInterface(DEVICE2, (void**)&d2))) { attach(kMkPsoS, d2, 47, DETOURS(dMkPsoS)); d2->Release(); } }
+    static std::atomic<bool> once{false}; ID3D12Device1* d1; if (!once.exchange(true) && SUCCEEDED(d->QueryInterface(__uuidof(ID3D12Device1), (void**)&d1))) { IUnknown *b = nullptr, *b1 = nullptr; if (SUCCEEDED(d1->CreatePipelineLibrary(nullptr, 0, LIBRARY0, (void**)&b)) && b) { std::lock_guard<std::mutex> l(hookMx); attach(kLoad, b, 9, DETOURS(dLoad)); if (SUCCEEDED(b->QueryInterface(LIBRARY1, (void**)&b1)) && b1) { attach(kLoadS, b1, 13, DETOURS(dLoadS)); b1->Release(); } b->Release(); } d1->Release(); }
 }
 static void hookDevice12(DV* d) {
     if (connected.exchange(true)) return; Inside g;
@@ -342,7 +385,7 @@ static DWORD WINAPI watch(LPVOID) {
             DV* d = nullptr; if (oCreate12 && SUCCEEDED(oCreate12(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(DV), (void**)&d)) && d) { hookDevice12(d); d->Release(); } }
         if (connected && nIndexed + nPlain + nIndirect > 20000) break; Sleep(10); }
     for (int i = 0; i < 6; i++) { Sleep(i ? 60000 : 20000); std::string t; { std::lock_guard<std::mutex> l(rigMx); for (auto& s : sims) for (auto& b : s->rig.batches) if (t.size() < 300) t += " " + std::to_string(b.count[0]); }
-        if (connected && (i < 3 || (nPatched == 0 && i < 40) || (i % 5 == 0 && i < 60))) logf("physics: %llu indexed, %llu plain, %llu indirect draws; avatar parts seen %llu, corrected %llu, missed %llu; bone lists corrected %llu, partial %llu; %.1f ms per search, %llu searches, %llu direct (%llu exact, %llu tried, %llu other objects); frames %u; largest part drawn %u; avatar part sizes:%s", (unsigned long long)nIndexed, (unsigned long long)nPlain, (unsigned long long)nIndirect, (unsigned long long)nOurs, (unsigned long long)nPatched, (unsigned long long)nMissed, (unsigned long long)nLists, (unsigned long long)nWaited, nSearch ? searchTime * 1000 / nSearch : 0., (unsigned long long)nSearch, (unsigned long long)nDirect, (unsigned long long)nExact, (unsigned long long)nTried, (unsigned long long)nOther, (unsigned)frames, (unsigned)biggest, t.c_str()); }
+        if (connected && (i < 3 || (nPatched == 0 && i < 40) || (i % 5 == 0 && i < 60))) logf("physics: %llu indexed, %llu plain, %llu indirect draws; avatar parts seen %llu, corrected %llu, missed %llu; bone lists corrected %llu, partial %llu; %.1f ms per search, %llu searches, %llu direct (%llu exact, %llu learnt, %llu as at the call, %llu tried), %llu nearby, %llu in doubt, %llu other objects; pipelines %u, read %u, from a library %u; %.2f ms per frame; frames %u; largest part drawn %u; avatar part sizes:%s", (unsigned long long)nIndexed, (unsigned long long)nPlain, (unsigned long long)nIndirect, (unsigned long long)nOurs, (unsigned long long)nPatched, (unsigned long long)nMissed, (unsigned long long)nLists, (unsigned long long)nWaited, nSearch ? searchTime * 1000 / nSearch : 0., (unsigned long long)nSearch, (unsigned long long)nDirect, (unsigned long long)nExact, (unsigned long long)nLearnt, (unsigned long long)nEarlier, (unsigned long long)nTried, (unsigned long long)nNear, (unsigned long long)nWeak, (unsigned long long)nOther, (unsigned)nPso, (unsigned)nPsoRead, (unsigned)nPsoLib, frameNo ? workTime * 1000 / frameNo : 0., (unsigned)frames, (unsigned)biggest, t.c_str()); }
     return 0;
 }
 void install12() { hookModule(); if (HANDLE t = CreateThread(nullptr, 0, watch, nullptr, 0, nullptr)) CloseHandle(t); }

@@ -17,7 +17,7 @@
 #include "render.h"
 void saveDiagnostic(const Bytes& b);
 namespace fs = std::filesystem;
-static const char* VERSION = "1.8";
+static const char* VERSION = "1.9";
 static HMODULE self; static fs::path base; static std::mutex logMx, buildMx; static std::once_flag initOnce; static thread_local int busy = 0;
 struct Busy { Busy() { busy++; } ~Busy() { busy--; } };
 
@@ -145,7 +145,7 @@ static std::wstring redirect(const wchar_t* name, bool logical) {
         if (!fs::exists(out / "done")) {
             DWORD t = GetTickCount(); logf("converting %s", utf8(dir.parent_path().filename().wstring() + L"/" + dir.filename().wstring()).c_str()); std::vector<std::unique_ptr<Par>> own; std::vector<Par*> ps; std::vector<fs::path> names;
             for (auto& f : files) { Bytes b = f.read(); if (!Par::looksLikePar(b)) continue; own.push_back(std::make_unique<Par>(std::move(b))); ps.push_back(own.back().get()); names.push_back(f.name); }
-            std::string folder = lower(utf8(dir.filename().wstring())); bool bare = isBare(folder); auto& A = prepared(); fs::path tags = cacheDir / "models"; { std::ifstream f(tags); u32 n = 0; if (f >> n) A.models = n; } if (bare) logf(A.top.empty() ? "  shirtless outfit, but no picture is in Clothing\\Thrown off: the avatar stays dressed" : "  shirtless outfit: the avatar's top is off");
+            std::string folder = lower(utf8(dir.filename().wstring())); bool bare = isBare(folder); auto& A = prepared(); fs::path tags = cacheDir / "models"; { std::ifstream f(tags); u32 n = 0; if (f >> n) A.models = n; } if (const char* e = getenv("VROID_LIST_MAX")) A.listMax = (size_t)atoi(e); if (bare) logf(A.top.empty() ? "  shirtless outfit, but no picture is in Clothing\\Thrown off: the avatar stays dressed" : "  shirtless outfit: the avatar's top is off");
             Bytes rigs; for (int i : convertCharacter(ps, A, rigs, bare)) writeFile(out / lower(utf8(names[i].wstring())), ps[i]->write());
             { auto n = std::to_string(A.models); writeFile(tags, Bytes(n.begin(), n.end())); } writeFile(out / "done", rigs); logf("done in %lu ms", GetTickCount() - t);
         }

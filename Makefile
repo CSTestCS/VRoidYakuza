@@ -15,12 +15,17 @@ $(B)/search.dll: $(filter-out $(B)/w_render12.o,$(OBJ)) src/render12.cpp src/din
 $(B)/nolayout.dll: $(filter-out $(B)/w_render12.o,$(OBJ)) src/render12.cpp src/dinput8.def
 	$(CXX) $(FLAGS) -msse4.1 -DNO_LAYOUT -c src/render12.cpp -o $(B)/nolayout12.o
 	$(CXX) -shared -static -s -o $@ $(filter-out $(B)/w_render12.o,$(OBJ)) $(B)/nolayout12.o src/dinput8.def -ld3d11
+$(B)/noshader.dll: $(filter-out $(B)/w_render12.o,$(OBJ)) src/render12.cpp src/dinput8.def
+	$(CXX) $(FLAGS) -msse4.1 -DNO_SHADER -c src/render12.cpp -o $(B)/noshader12.o
+	$(CXX) -shared -static -s -o $@ $(filter-out $(B)/w_render12.o,$(OBJ)) $(B)/noshader12.o src/dinput8.def -ld3d11
 $(B)/w_%.o: src/%.cpp $(wildcard src/*.h)
 	@mkdir -p $(B); $(CXX) $(FLAGS) -c $< -o $@
 $(B)/mh/%.o: third_party/minhook/src/%.c
 	@mkdir -p $(dir $@); $(CC) -O2 -c $< -o $@
 $(B)/convert_test: tests/convert_test.cpp $(CORE:%=src/%.cpp) $(wildcard src/*.h)
 	@mkdir -p $(B); g++ -std=c++20 -O2 -g -fsanitize=address,undefined -o $@ tests/convert_test.cpp $(CORE:%=src/%.cpp) -lpthread
+$(B)/match_test: tests/match_test.cpp src/physics.cpp $(wildcard src/*.h)
+	@mkdir -p $(B); g++ -std=c++20 -O2 -o $@ tests/match_test.cpp src/physics.cpp
 $(B)/sim_test: tests/sim_test.cpp src/physics.cpp $(wildcard src/*.h)
 	@mkdir -p $(B); g++ -std=c++20 -O2 -g -fsanitize=address,undefined -o $@ tests/sim_test.cpp src/physics.cpp
 $(B)/d3dgame.exe: tests/d3dgame.cpp $(B)/dinput8.dll

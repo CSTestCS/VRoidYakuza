@@ -44,8 +44,10 @@ bool isPalette(const float* f, size_t n, const RigBatch& b, const Palette& p) {
     for (size_t i = 1; i < k; i++) { const float* m = f + s * i; if (!rigid(m, l) || (b.same[i] != (int)i && memcmp(m, f + s * b.same[i], s * 4))) return false; }
     // Different bones that all hold one matrix: a model that is not animated yet. Nothing to correct, and any other list would look alike.
     bool distinct = false, differ = false; for (size_t i = 1; i < k; i++) { distinct |= b.same[i] == (int)i; differ |= memcmp(f + s * i, f, s * 4) != 0; } if (distinct && !differ) return false;
-    // The two repeats at the end name the part: they must match their own marker and no other.
-    for (size_t i = k - 2; k > 8 && i < k; i++) for (int m : b.mark) if (m >= 0 && b.same[m] != b.same[i] && !memcmp(f + s * m, f + s * i, s * 4)) return false; return true;
+    // The markers are far apart on the body and never turn alike; in a list read from the wrong place they do.
+    for (int x = 0; x < 6; x++) for (int y = 0; y < x; y++) if (b.mark[x] >= 0 && b.mark[y] >= 0 && b.same[b.mark[x]] != b.same[b.mark[y]] && !memcmp(f + s * b.mark[x], f + s * b.mark[y], s * 4)) return false;
+    // The four repeats after the markers name the part: they must match their own marker and no other.
+    for (size_t i = 6; k > 9 && i < 10; i++) for (int m : b.mark) if (m >= 0 && b.same[m] != b.same[i] && !memcmp(f + s * m, f + s * i, s * 4)) return false; return true;
 }
 bool findPalette(const float* f, size_t n, const RigBatch& b, size_t from, Palette& out) {
     for (size_t at = from; at + 12 * b.slot.size() <= n; at += 4) { if (!(std::fabs(f[at]) < 4)) continue; for (int l = 0; l < 3; l++) if (isPalette(f, n, b, {at, l})) { out = {at, l}; return true; } }
