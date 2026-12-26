@@ -18,6 +18,9 @@ $(B)/nolayout.dll: $(filter-out $(B)/w_render12.o,$(OBJ)) src/render12.cpp src/d
 $(B)/noshader.dll: $(filter-out $(B)/w_render12.o,$(OBJ)) src/render12.cpp src/dinput8.def
 	$(CXX) $(FLAGS) -msse4.1 -DNO_SHADER -c src/render12.cpp -o $(B)/noshader12.o
 	$(CXX) -shared -static -s -o $@ $(filter-out $(B)/w_render12.o,$(OBJ)) $(B)/noshader12.o src/dinput8.def -ld3d11
+$(B)/stale.dll: $(filter-out $(B)/w_render12.o,$(OBJ)) src/render12.cpp src/dinput8.def
+	$(CXX) $(FLAGS) -msse4.1 -DSTALE -c src/render12.cpp -o $(B)/stale12.o
+	$(CXX) -shared -static -s -o $@ $(filter-out $(B)/w_render12.o,$(OBJ)) $(B)/stale12.o src/dinput8.def -ld3d11
 $(B)/w_%.o: src/%.cpp $(wildcard src/*.h)
 	@mkdir -p $(B); $(CXX) $(FLAGS) -c $< -o $@
 $(B)/mh/%.o: third_party/minhook/src/%.c
